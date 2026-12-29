@@ -1,4 +1,4 @@
-# Exam Monitor — Full details
+# Exam Monitor: technical documentation
 
 React + Node web app for camera-proctored exams. It has an **admin portal** (build exams, live monitor, results) and a **candidate portal** (system check, identity enrollment, two assessments with a 45-minute unmonitored break).
 
@@ -66,7 +66,7 @@ Each incident has a start and end time, duration, confidence, message and a JPEG
 
 The live monitor shows, per candidate: a thumbnail refreshed about every 6 s, the **number of people in frame**, face, head, gaze, identity, voice, objects, fullscreen and tab state, active alerts, and an incident feed.
 
-## Summary and scoring (rule-based, no AI)
+## Summary and scoring (rule-based)
 
 - Each incident type has a weight in `shared/eventTypes.json`. Long incidents count up to 2x.
 - Risk score = sum of the weights, capped at 100. A score of 20 or more is **Review** and 50 or more is **Flagged**.
@@ -97,13 +97,13 @@ client/src/pages/candidate  system check, assessment UI, break room
 
 Data (SQLite database and snapshots) lives in `server/data/`. Delete it and run `npm run seed` to start fresh.
 
-## Licences
+## Licenses
 
-Everything the app uses is open source under permissive licences: free to use, including commercially, with no fee and no permission needed. The only condition is keeping the copyright and licence notices. Nothing is GPL/AGPL or "non-commercial".
+Everything the app uses is open source under permissive licenses: free to use, including commercially, with no fee and no permission needed. The only condition is keeping the copyright and license notices. Nothing is GPL/AGPL or "non-commercial".
 
 **Models (all run in the candidate's browser)**
 
-| Model | Used for | Licence |
+| Model | Used for | License |
 |---|---|---|
 | MediaPipe Face Landmarker (Google) | faces, head pose, eyes, mouth | Apache-2.0 |
 | MediaPipe Hand Landmarker (Google) | hands | Apache-2.0 |
@@ -116,17 +116,16 @@ Voice and sound detection use the browser's Web Audio API; no model is involved.
 
 **Libraries and fonts**
 
-| | Licence |
+| | License |
 |---|---|
 | React, React Router, Vite, Tailwind CSS, CodeMirror, onnxruntime-web, face-api (@vladmandic), Express, better-sqlite3, jsonwebtoken, bcryptjs and their dependencies | MIT, ISC, BSD or Apache-2.0 (checked with `npm ls` across every production dependency) |
 | MediaPipe Tasks Vision, flatbuffers | Apache-2.0 |
 | Inter and JetBrains Mono fonts (bundled via @fontsource, not loaded from Google) | SIL Open Font License 1.1 |
 
-## Notes / limits
+## Notes and limitations
 
-- Detection quality depends on lighting and camera angle. Every incident carries a snapshot so a human makes the final call.
-- Speed: every model runs once during the system check ("Preparing detection models…") so its one-time start-up cost (several seconds on integrated graphics) is never paid during an assessment. During the exam a full check takes about 0.1 s on an Intel UHD 630, and a phone shown for one second is flagged within about half a second.
-- Large over-ear headphones can look like a phone to the general object model. A "phone" right beside the head is therefore confirmed by the Open Images model, which knows both, before it is reported.
-- Over-ear headphones are detected reliably. Small in-ear earbuds are harder and can be missed in low light or under hair. One hit at 50% or more, or two weaker hits within 8 s, raises an incident.
-- The Open Images model (`client/public/models/oiv4-ssd-mobilenet-v2.onnx`, 29 MB) is included. To rebuild it from Google's original, run `python client/scripts/convert_openimages_model.py` (needs TensorFlow 2.15 and tf2onnx). Without it the app still works, but headphone detection is disabled.
-- Coding answers run in `node:vm`, which is fine for local use. Move them to an isolated runner before hosting publicly.
+- Detection accuracy depends on lighting and camera position. Every incident includes a snapshot so that an examiner makes the final decision.
+- Each model is run once during the system check, so its initialisation cost is not incurred during an assessment. On integrated graphics (Intel UHD 630) a complete detection cycle takes about 0.1 s.
+- Over-ear headphones are detected reliably. Small in-ear earbuds may be missed in low light or when covered by hair.
+- The Open Images model (`client/public/models/oiv4-ssd-mobilenet-v2.onnx`, 29 MB) is included in the repository. It can be rebuilt from the original with `python client/scripts/convert_openimages_model.py` (requires TensorFlow 2.15 and tf2onnx). Without it the application still runs, but headphone detection is disabled.
+- Coding answers are evaluated with `node:vm`, which is suitable for local use only. Use an isolated execution service for public deployments.

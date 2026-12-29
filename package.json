@@ -2,7 +2,13 @@
   "name": "exam-monitor",
   "private": true,
   "version": "1.0.0",
-  "description": "Proctored examination platform with live camera monitoring",
+  "description": "Proctored online examination platform with in-browser camera, audio and browser monitoring",
+  "license": "MIT",
+  "author": "Yara Pranav",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yarapranav/exam-monitor.git"
+  },
   "scripts": {
     "setup": "npm install && cd server && npm install && cd ../client && npm install && cd .. && npm run seed",
     "dev": "concurrently -n server,client -c gray,white \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
