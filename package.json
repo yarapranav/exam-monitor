@@ -1,0 +1,14 @@
+{
+  "name": "exam-monitor",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Proctored examination platform with live camera monitoring",
+  "scripts": {
+    "setup": "npm install && cd server && npm install && cd ../client && npm install && cd .. && npm run seed",
+    "dev": "concurrently -n server,client -c gray,white \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "seed": "npm --prefix server run seed"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}

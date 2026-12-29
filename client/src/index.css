@@ -1,0 +1,90 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* No motion anywhere — the product is used under exam pressure and on modest hardware. */
+*,
+*::before,
+*::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+
+@layer base {
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    @apply bg-neutral-50 text-[14px] leading-normal text-neutral-900 antialiased;
+    font-feature-settings: 'cv11', 'ss01', 'tnum' 0;
+  }
+  ::selection { @apply bg-neutral-900 text-white; }
+  :focus-visible { outline: 2px solid #0a0a0a; outline-offset: 2px; }
+  hr { @apply border-neutral-200; }
+}
+
+@layer components {
+  /* Buttons */
+  .btn {
+    @apply inline-flex h-9 select-none items-center justify-center gap-2 whitespace-nowrap rounded-md border px-4
+      text-sm font-medium disabled:cursor-not-allowed;
+  }
+  .btn-primary {
+    @apply btn border-neutral-950 bg-neutral-950 text-white hover:border-neutral-800 hover:bg-neutral-800
+      disabled:border-neutral-300 disabled:bg-neutral-300 disabled:text-neutral-500;
+  }
+  .btn-secondary {
+    @apply btn border-neutral-300 bg-white text-neutral-900 hover:border-neutral-400 hover:bg-neutral-100
+      disabled:bg-white disabled:text-neutral-400;
+  }
+  .btn-ghost {
+    @apply btn border-transparent bg-transparent text-neutral-700 hover:bg-neutral-100 hover:text-neutral-950
+      disabled:text-neutral-400;
+  }
+  .btn-danger {
+    @apply btn border-neutral-950 bg-white text-neutral-950 hover:bg-neutral-950 hover:text-white;
+  }
+  .btn-sm { @apply h-8 px-3 text-[13px]; }
+  .btn-lg { @apply h-11 px-6 text-[15px]; }
+  .btn-icon { @apply h-8 w-8 px-0; }
+
+  /* Forms */
+  .input {
+    @apply h-9 w-full rounded-md border border-neutral-300 bg-white px-3 text-sm text-neutral-900
+      placeholder:text-neutral-400 hover:border-neutral-400 focus:border-neutral-950 focus:outline-none
+      focus:ring-1 focus:ring-neutral-950 disabled:bg-neutral-100 disabled:text-neutral-500;
+  }
+  textarea.input { @apply h-auto py-2 leading-relaxed; }
+  select.input { @apply pr-8; }
+  .label { @apply mb-1.5 block text-[13px] font-medium text-neutral-800; }
+  .hint { @apply mt-1.5 text-xs text-neutral-500; }
+
+  /* Surfaces */
+  .card { @apply rounded-lg border border-neutral-200 bg-white; }
+  .card-header { @apply flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 px-5 py-3.5; }
+  .card-title { @apply text-[15px] font-semibold text-neutral-950; }
+  .card-body { @apply p-5; }
+  .section-label { @apply text-2xs font-semibold uppercase tracking-[0.08em] text-neutral-500; }
+
+  /* Tables */
+  .table { @apply w-full border-collapse text-sm; }
+  .table th {
+    @apply whitespace-nowrap border-b border-neutral-200 bg-neutral-50 px-4 py-2.5 text-left text-2xs font-semibold
+      uppercase tracking-[0.06em] text-neutral-500;
+  }
+  .table td { @apply border-b border-neutral-100 px-4 py-3 align-middle; }
+  .table tbody tr:last-child td { @apply border-b-0; }
+  .table tbody tr.row-link { @apply cursor-pointer hover:bg-neutral-50; }
+
+  .kbd { @apply rounded border border-neutral-300 bg-neutral-50 px-1.5 py-0.5 font-mono text-xs; }
+}
+
+.mirror { transform: scaleX(-1); }
+
+.cm-editor { font-size: 13px; }
+.cm-editor.cm-focused { outline: none !important; }
+.cm-gutters { background: #fafafa !important; border-right: 1px solid #e5e5e5 !important; }
+
+@media print {
+  body { background: white; }
+  .no-print { display: none !important; }
+}

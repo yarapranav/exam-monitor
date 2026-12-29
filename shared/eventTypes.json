@@ -1,0 +1,51 @@
+{
+  "categories": {
+    "people": "People in frame",
+    "identity": "Identity",
+    "objects": "Prohibited objects",
+    "attention": "Head & gaze",
+    "behaviour": "Face behaviour",
+    "camera": "Camera integrity",
+    "audio": "Audio",
+    "browser": "Browser & screen"
+  },
+  "types": {
+    "no_person":          { "label": "Candidate not in frame",            "category": "people",    "severity": "high",   "weight": 20 },
+    "multiple_people":    { "label": "Multiple people in frame",          "category": "people",    "severity": "high",   "weight": 25 },
+
+    "identity_mismatch":  { "label": "Face does not match enrolled photo", "category": "identity", "severity": "high",   "weight": 35 },
+
+    "phone_detected":     { "label": "Mobile phone detected",             "category": "objects",   "severity": "high",   "weight": 30 },
+    "book_detected":      { "label": "Book / paper detected",             "category": "objects",   "severity": "medium", "weight": 15 },
+    "device_detected":    { "label": "Laptop / extra screen detected",    "category": "objects",   "severity": "medium", "weight": 15 },
+    "headphones_detected": { "label": "Headphones / earphones detected",  "category": "objects",   "severity": "high",   "weight": 25 },
+
+    "looking_away":       { "label": "Looking away from the screen",      "category": "attention", "severity": "medium", "weight": 3 },
+    "gaze_away":          { "label": "Eyes looking away from screen",     "category": "attention", "severity": "low",    "weight": 4 },
+    "repeated_looking_away": { "label": "Repeatedly looking away from the screen", "category": "attention", "severity": "high", "weight": 12 },
+
+    "talking":            { "label": "Talking / mouth movement",          "category": "behaviour", "severity": "medium", "weight": 8 },
+    "eyes_closed":        { "label": "Eyes closed for a long time",       "category": "behaviour", "severity": "low",    "weight": 3 },
+    "face_covered":       { "label": "Face covered / hand over face",     "category": "behaviour", "severity": "low",    "weight": 4 },
+
+    "camera_blocked":     { "label": "Camera covered or blank",           "category": "camera",    "severity": "high",   "weight": 20 },
+    "low_light":          { "label": "Very low lighting",                 "category": "camera",    "severity": "low",    "weight": 3 },
+    "frozen_frame":       { "label": "Camera feed frozen",                "category": "camera",    "severity": "high",   "weight": 20 },
+    "camera_lost":        { "label": "Camera disconnected",               "category": "camera",    "severity": "high",   "weight": 20 },
+    "virtual_camera":     { "label": "Virtual camera software in use",    "category": "camera",    "severity": "high",   "weight": 25 },
+
+    "voice_detected":     { "label": "Voice / speech detected",           "category": "audio",     "severity": "medium", "weight": 8 },
+    "other_voice":        { "label": "Another person's voice",            "category": "audio",     "severity": "medium", "weight": 15 },
+    "loud_noise":         { "label": "Loud noise",                        "category": "audio",     "severity": "low",    "weight": 3 },
+    "mic_lost":           { "label": "Microphone disconnected",           "category": "audio",     "severity": "medium", "weight": 8 },
+
+    "tab_switch":         { "label": "Switched tab / minimised window",   "category": "browser",   "severity": "high",   "weight": 12 },
+    "window_blur":        { "label": "Focus left the exam window",        "category": "browser",   "severity": "medium", "weight": 8 },
+    "fullscreen_exit":    { "label": "Exited fullscreen",                 "category": "browser",   "severity": "medium", "weight": 8 },
+    "copy_paste":         { "label": "Copy / cut / paste attempt",        "category": "browser",   "severity": "medium", "weight": 10 },
+    "right_click":        { "label": "Right-click",                       "category": "browser",   "severity": "low",    "weight": 2 },
+    "devtools_shortcut":  { "label": "Blocked shortcut (devtools, print)", "category": "browser",  "severity": "medium", "weight": 15 },
+    "multiple_monitors":  { "label": "Multiple monitors connected",       "category": "browser",   "severity": "high",   "weight": 15 },
+    "window_resized":     { "label": "Exam window resized / split screen", "category": "browser",  "severity": "low",    "weight": 5 }
+  }
+}

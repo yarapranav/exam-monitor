@@ -1,0 +1,10 @@
+node_modules/
+dist/
+server/data/
+client/public/models/*
+!client/public/models/oiv4-ssd-mobilenet-v2.onnx
+!client/public/models/oiv4-ssd-mobilenet-v2.classes.json
+client/public/mediapipe-wasm/
+client/public/ort/
+*.log
+.env
