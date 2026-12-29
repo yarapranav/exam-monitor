@@ -114,9 +114,14 @@ Open **http://localhost:5173** and sign in:
 - To skip the 45-minute break while testing: **End break now** on the admin Live monitor or Results page.
 - To start fresh: delete `server/data/` and run `npm run seed`.
 - The API runs on port 4580; change it with the `API_PORT` environment variable.
+- Hosting it on a server for real exams: set `JWT_SECRET` to a long random value (it signs logins). If it isn't set, a random one is created in `server/data/jwt-secret` on first start.
 
 ## Tech
 
 React, TypeScript, Vite and Tailwind (`client/`); Node, Express and SQLite (`server/`); incident types and weights in `shared/eventTypes.json`.
 
 Full details (every incident type, scoring rules, project layout, all licences, limits): [docs/DETAILS.md](docs/DETAILS.md)
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The bundled models and libraries keep their own permissive licences (Apache-2.0, MIT, BSD, public domain, OFL), listed in [docs/DETAILS.md](docs/DETAILS.md#licences).
