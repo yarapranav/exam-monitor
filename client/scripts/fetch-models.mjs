@@ -40,9 +40,10 @@ const faceApiSrc = join(root, 'node_modules', '@vladmandic', 'face-api', 'model'
 const wanted = ['tiny_face_detector_model', 'face_landmark_68_tiny_model', 'face_recognition_model'];
 if (existsSync(faceApiSrc)) {
   for (const f of readdirSync(faceApiSrc)) {
-    if (wanted.some((w) => f.startsWith(w))) cpSync(join(faceApiSrc, f), join(faceApiDir, f));
+    const dest = join(faceApiDir, f);
+    if (wanted.some((w) => f.startsWith(w)) && !existsSync(dest)) cpSync(join(faceApiSrc, f), dest);
   }
-  console.log('[models] copied face-api models');
+  console.log('[models] face-api models ready');
 } else {
   console.warn('[models] @vladmandic/face-api not installed yet, skipping');
 }

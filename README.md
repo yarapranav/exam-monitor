@@ -35,7 +35,7 @@ Exam Monitor is a web application for running proctored online examinations. Exa
 ```bash
 git clone https://github.com/yarapranav/exam-monitor.git
 cd exam-monitor
-npm run setup   # installs dependencies, downloads the detection models and creates demo data
+npm run setup   # installs dependencies and creates demo data
 npm run dev     # starts the API and the web app
 ```
 
@@ -79,7 +79,7 @@ Speech and noise detection use the Web Audio API and do not require a model.
 
 The two object detectors are used together. EfficientDet-Lite0 analyses the full camera frame about twice per second. SSD MobileNet V2 runs in a Web Worker and analyses one region at a time (hands, head and shoulders, ears, or the full frame), located from the face and hand landmarks, which improves detection of small or partly hidden objects. Mobile phones are checked by both models and their results are combined. Because over-ear headphones can resemble a phone to the COCO model, a phone reported next to the head is accepted only if the Open Images model does not identify headphones there.
 
-Model files are stored in `client/public/models/`. The ONNX model is included in the repository and can be rebuilt from the original TensorFlow model with `client/scripts/convert_openimages_model.py`. The other models are downloaded by `npm run setup`.
+All model files are included in the repository in `client/public/models/`, with their sources and licenses listed in [client/public/models/NOTICE.md](client/public/models/NOTICE.md). The ONNX model can be rebuilt from the original TensorFlow model with `client/scripts/convert_openimages_model.py`.
 
 ## Detection rules
 

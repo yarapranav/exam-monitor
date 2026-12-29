@@ -9,7 +9,7 @@ All video analysis runs **in the candidate's browser**. Only incidents, evidence
 Requirements: Node 20+, Chrome or Edge, a webcam and a microphone.
 
 ```bash
-npm run setup   # installs everything, downloads ML models (~19 MB), seeds demo data
+npm run setup   # installs everything and seeds demo data (models are included in the repository)
 npm run dev     # API on :4580, app on http://localhost:5173
 ```
 
@@ -127,5 +127,5 @@ Voice and sound detection use the browser's Web Audio API; no model is involved.
 - Detection accuracy depends on lighting and camera position. Every incident includes a snapshot so that an examiner makes the final decision.
 - Each model is run once during the system check, so its initialisation cost is not incurred during an assessment. On integrated graphics (Intel UHD 630) a complete detection cycle takes about 0.1 s.
 - Over-ear headphones are detected reliably. Small in-ear earbuds may be missed in low light or when covered by hair.
-- The Open Images model (`client/public/models/oiv4-ssd-mobilenet-v2.onnx`, 29 MB) is included in the repository. It can be rebuilt from the original with `python client/scripts/convert_openimages_model.py` (requires TensorFlow 2.15 and tf2onnx). Without it the application still runs, but headphone detection is disabled.
+- All models are included in `client/public/models/` (sources and licenses in `NOTICE.md` there). If a MediaPipe model is missing, `npm run setup` downloads it from Google, and the app falls back to Google's model CDN at runtime. The Open Images model (`oiv4-ssd-mobilenet-v2.onnx`, 29 MB) can be rebuilt from the original with `python client/scripts/convert_openimages_model.py` (requires TensorFlow 2.15 and tf2onnx). Without it the application still runs, but headphone detection is disabled.
 - Coding answers are evaluated with `node:vm`, which is suitable for local use only. Use an isolated execution service for public deployments.

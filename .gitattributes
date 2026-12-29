@@ -2,5 +2,6 @@
 *.onnx binary
 *.tflite binary
 *.task binary
+*.bin binary
 *.jpg binary
 *.png binary
