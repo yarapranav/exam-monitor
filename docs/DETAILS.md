@@ -24,6 +24,8 @@ The seed creates a sample exam with 5 + 5 MCQ and coding questions, 30 minutes p
 
 To change the API port, set `API_PORT` (default `4580`) before `npm run dev`.
 
+Logins are signed with `JWT_SECRET`. Set it when hosting; if it isn't set, a random secret is generated on first start and stored in `server/data/jwt-secret`.
+
 ## Exam flow
 
 1. **Rules and consent**
