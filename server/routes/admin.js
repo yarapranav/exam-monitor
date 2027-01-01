@@ -35,12 +35,12 @@ router.get('/exams', (req, res) => {
 });
 
 router.post('/exams', (req, res) => {
-  const { title, description = '', break_minutes = 45, max_violations = 5 } = req.body || {};
+  const { title, description = '', break_minutes = 45, max_violations = 5, require_screen_share = true } = req.body || {};
   if (!title?.trim()) return res.status(400).json({ error: 'Title is required' });
   const tx = db.transaction(() => {
     const id = Number(
-      db.prepare('INSERT INTO exams (title, description, break_minutes, max_violations, created_at) VALUES (?, ?, ?, ?, ?)')
-        .run(title.trim(), description, Number(break_minutes) || 45, Math.max(0, Number(max_violations) || 0), Date.now()).lastInsertRowid,
+      db.prepare('INSERT INTO exams (title, description, break_minutes, max_violations, require_screen_share, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(title.trim(), description, Number(break_minutes) || 45, Math.max(0, Number(max_violations) || 0), require_screen_share ? 1 : 0, Date.now()).lastInsertRowid,
     );
     const ins = db.prepare('INSERT INTO assessments (exam_id, position, title, duration_minutes) VALUES (?, ?, ?, ?)');
     ins.run(id, 1, 'Assessment 1', 60);
@@ -57,18 +57,32 @@ router.get('/exams/:id', (req, res) => {
 });
 
 router.put('/exams/:id', (req, res) => {
-  const { title, description, break_minutes, max_violations } = req.body || {};
+  const { title, description, break_minutes, max_violations, require_screen_share } = req.body || {};
   db.prepare(`UPDATE exams SET title = COALESCE(?, title), description = COALESCE(?, description),
-      break_minutes = COALESCE(?, break_minutes), max_violations = COALESCE(?, max_violations) WHERE id = ?`)
+      break_minutes = COALESCE(?, break_minutes), max_violations = COALESCE(?, max_violations),
+      require_screen_share = COALESCE(?, require_screen_share) WHERE id = ?`)
     .run(
       title ?? null, description ?? null, break_minutes != null ? Number(break_minutes) : null,
-      max_violations != null ? Math.max(0, Number(max_violations) || 0) : null, Number(req.params.id),
+      max_violations != null ? Math.max(0, Number(max_violations) || 0) : null,
+      require_screen_share != null ? (require_screen_share ? 1 : 0) : null, Number(req.params.id),
     );
   res.json({ ok: true });
 });
 
+// Deleting an exam or a candidate also deletes their sessions (foreign keys); their incident
+// photos on disk go too, so no candidate's images outlive their record.
+function removeSessionFiles(ids) {
+  for (const sid of ids) {
+    rmSync(join(UPLOAD_DIR, `s${sid}`), { recursive: true, force: true });
+    clearLive(sid);
+  }
+}
+
 router.delete('/exams/:id', (req, res) => {
-  db.prepare('DELETE FROM exams WHERE id = ?').run(Number(req.params.id));
+  const id = Number(req.params.id);
+  const sessions = db.prepare('SELECT id FROM sessions WHERE exam_id = ?').all(id).map((r) => r.id);
+  db.prepare('DELETE FROM exams WHERE id = ?').run(id);
+  removeSessionFiles(sessions);
   res.json({ ok: true });
 });
 
@@ -164,7 +178,10 @@ router.post('/candidates', (req, res) => {
 });
 
 router.delete('/candidates/:id', (req, res) => {
-  db.prepare("DELETE FROM users WHERE id = ? AND role = 'candidate'").run(Number(req.params.id));
+  const id = Number(req.params.id);
+  const sessions = db.prepare("SELECT s.id FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.id = ? AND u.role = 'candidate'").all(id).map((r) => r.id);
+  const { changes } = db.prepare("DELETE FROM users WHERE id = ? AND role = 'candidate'").run(id);
+  if (changes) removeSessionFiles(sessions);
   res.json({ ok: true });
 });
 
@@ -245,6 +262,7 @@ router.get('/sessions/:id/report', (req, res) => {
     exam,
     metrics,
     events,
+    screens: db.prepare('SELECT id, assessment, taken_at, reason, path FROM screen_captures WHERE session_id = ? AND path != \'\' ORDER BY taken_at').all(s.id),
     sections,
     summary: buildSummary({ session: s, exam, assessments, events, metrics, candidateName: user?.name ?? 'Candidate' }),
   });
@@ -265,6 +283,7 @@ router.post('/sessions/:id/reset', (req, res) => {
     db.prepare('DELETE FROM events WHERE session_id = ?').run(id);
     db.prepare('DELETE FROM answers WHERE session_id = ?').run(id);
     db.prepare('DELETE FROM question_time WHERE session_id = ?').run(id);
+    db.prepare('DELETE FROM screen_captures WHERE session_id = ?').run(id);
     db.prepare(`UPDATE sessions SET status = 'assigned', reference_descriptor = NULL, reference_photo = NULL,
       a1_started_at = NULL, a1_submitted_at = NULL, break_ends_at = NULL, a2_started_at = NULL, a2_submitted_at = NULL,
       a1_auto_reason = NULL, a2_auto_reason = NULL, metrics = '{}' WHERE id = ?`).run(id);

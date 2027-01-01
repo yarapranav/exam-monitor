@@ -1,10 +1,11 @@
 import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
-export const DATA_DIR = join(here, 'data');
+// DATA_DIR can point elsewhere (a mounted disk in production, a temporary folder in tests).
+export const DATA_DIR = process.env.DATA_DIR ? resolve(process.env.DATA_DIR) : join(here, 'data');
 export const UPLOAD_DIR = join(DATA_DIR, 'uploads');
 mkdirSync(UPLOAD_DIR, { recursive: true });
 
@@ -123,6 +124,34 @@ CREATE TABLE IF NOT EXISTS question_time (
   PRIMARY KEY (session_id, question_id)
 );
 `);
+
+// Signed-in browsers. The cookie holds a random token; only its SHA-256 is stored, so the
+// database alone cannot be used to sign in. Deleting a row signs that browser out.
+db.exec(`
+CREATE TABLE IF NOT EXISTS auth_sessions (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  portal TEXT NOT NULL CHECK (portal IN ('admin', 'candidate')),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions (user_id);
+`);
+
+// Screenshots of the candidate's shared screen, taken during assessments (admin only).
+db.exec(`
+CREATE TABLE IF NOT EXISTS screen_captures (
+  id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  assessment INTEGER NOT NULL,
+  taken_at INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  path TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_screen_captures_session ON screen_captures (session_id, taken_at);
+`);
+// Whether candidates must share their entire screen during assessments (1 = required).
+ensureColumn('exams', 'require_screen_share', 'require_screen_share INTEGER NOT NULL DEFAULT 1');
 
 export const parseJson = (s, fallback = null) => {
   if (s == null) return fallback;

@@ -4,8 +4,9 @@ import { AudioMonitor } from './AudioMonitor';
 import { BrowserMonitor } from './BrowserMonitor';
 import { ConditionTracker, type ConditionOptions, type EventHandle } from './ConditionTracker';
 import type { EventType } from './eventTypes';
-import { FrameAnalyzer, captureSnapshot } from './FrameAnalyzer';
-import { MATCH_THRESHOLD, bestMatch, describeFaces } from './identity';
+import { FrameAnalyzer, captureSnapshot, isBlocked } from './FrameAnalyzer';
+import { IDENTITY_WINDOW_MS, MATCH_THRESHOLD, describeTrackedFace, faceDistance, identityVerdict, type IdentitySample } from './identity';
+import { OI_ORDER, besideHead, bestCocoPhone, headphoneSightings, heldObjectState, phoneSightings, zoomedPhone, type OIChecked } from './heldObjects';
 import type { VisionModels } from './models';
 import type { OIPass } from './OpenImagesDetector';
 
@@ -35,8 +36,16 @@ const TICK_MS = 250;            // face, frame and audio analysis (~4 per second
 // Objects and hands alternate ticks, so each runs about twice a second: a phone
 // shown for a single second is still seen in at least two frames.
 const OBJECT_EVERY_MS = 450;    // person / phone / book / screen detection
+// After a possible phone sighting the object model looks again every tick for a while, so a
+// second sighting (needed below 40% confidence) comes within about a second.
+const PHONE_RECHECK_MS = 2000;
 const HAND_EVERY_MS = 450;      // hand landmarks (hand-over-face, and where to zoom for phones)
-const IDENTITY_EVERY_MS = 12000; // face recognition against the enrolled photo
+// Face recognition against the enrolled photo: one sample about every 0.5 s while the face
+// is turned to the camera; the verdict covers the last 3 s (see identityVerdict).
+const IDENTITY_SAMPLE_MS = 500;
+// After the face has been out of view this long, earlier samples are dropped, so whoever
+// comes back is judged on their own frames only.
+const IDENTITY_GAP_RESET_MS = 500;
 // Runs in a worker (~0.1 s per pass with WebGPU, ~0.2 s on CPU), so it can run back to back
 // without slowing the page: about 4 passes a second, most of them looking for phones.
 const OPEN_IMAGES_EVERY_MS = 200;
@@ -45,38 +54,6 @@ const SOURCE_LABEL: Record<string, string> = {
   coco: 'in view', frame: 'in view', head: 'near the head', ears: 'at the ear', hands: 'in hand',
 };
 
-/**
- * Fuses sightings of one object from several detectors and zoomed passes.
- * On when a single strong sighting is seen, or enough weaker ones repeat
- * within the window — so a briefly or partly visible object still counts.
- */
-interface Sighting { t: number; score: number; source: string; snapshot?: string; nearHead?: boolean }
-
-class Sightings {
-  private hits: Sighting[] = [];
-  constructor(private windowMs: number, private strong: number, private minHits: number) {}
-
-  /** `snapshot` is the analysed frame, for detectors that answer after the moment has passed. */
-  add(t: number, score: number, source: string, snapshot?: string, nearHead = false) {
-    this.hits.push({ t, score, source, snapshot, nearHead });
-  }
-
-  /** Any sighting in the last `ms`, optionally only from sources other than `except`. */
-  seen(t: number, ms: number, except?: string) {
-    return this.hits.some((h) => t - h.t < ms && h.source !== except);
-  }
-
-  /** `skip` leaves out sightings that are not trusted (yet). */
-  state(t: number, skip: (h: Sighting) => boolean = () => false) {
-    this.hits = this.hits.filter((h) => t - h.t < this.windowMs);
-    const counted = this.hits.filter((h) => !skip(h));
-    const top = counted.reduce<Sighting | null>((b, h) => (!b || h.score > b.score ? h : b), null);
-    return { on: !!top && (top.score >= this.strong || counted.length >= this.minHits), top };
-  }
-}
-
-/** How long a COCO "phone" beside the head waits for the Open Images model's opinion. */
-const NEAR_HEAD_HOLD_MS = 700;
 const LIVE_EVERY_MS = 500;
 // Not watching the screen for this long is a look-away warning (the server turns
 // every fifth warning into a violation). Looking down is excluded: candidates
@@ -120,23 +97,32 @@ export class ProctorEngine {
   private timer = 0;
   private nextId = 1;
   private persistent: EventHandle[] = [];
+  private screenStopped: EventHandle | null = null;
   private cleanups: (() => void)[] = [];
 
   private objects = { at: -Infinity, persons: 0, labels: [] as string[] };
   /** Primary face bounds (0..1 of the frame) from the latest tick, or null. */
   private faceBox: { x0: number; y0: number; x1: number; y1: number } | null = null;
+  /** Where the face last was: a phone held up in front of it hides the face itself. */
+  private lastFace: { box: { x0: number; y0: number; x1: number; y1: number }; at: number } | null = null;
   private hands = { at: -Infinity, nearFace: false, landmarks: [] as NormalizedLandmark[][] };
+  private zoomTurn = 0;
+  private zoomCanvas = document.createElement('canvas');
   private lastObjectRun = -Infinity;
   private lastHandRun = -Infinity;
   private lastIdentityRun: number;
   private identityBusy = false;
-  private identityStreak = 0;
+  private identitySamples: IdentitySample[] = [];
+  private identityOn = false;
+  private identityBest = 0;
+  private noFaceSince: number | null = null;
   private lastLoudNoise = 0;
-  // Phone: one sighting at 40%+, or two weaker ones within 3 s, is enough.
-  private phone = new Sightings(3000, 0.4, 2);
-  private headphones = new Sightings(8000, 0.5, 2);
+  // Phone: one sighting at 40%+, or two weaker ones within 3 s, is enough (see heldObjects.ts).
+  private phone = phoneSightings();
+  private headphones = headphoneSightings();
   private objectsOn = { phone: false, headphones: false };
-  private openImages = { last: -Infinity, busy: false, next: 0 };
+  // headWanted: a COCO phone sighting near the head is waiting for the headphone check.
+  private openImages = { last: -Infinity, busy: false, next: 0, checked: {} as OIChecked, headWanted: false };
   private oiFrame = document.createElement('canvas');
 
   private calibration: { yaw: number[]; pitch: number[] } = { yaw: [], pitch: [] };
@@ -144,6 +130,8 @@ export class ProctorEngine {
   private jaw: { t: number; v: number }[] = [];
   private mouthStill = false;
   private watch = { sideways: false, gazeAway: false, head: null as LiveState['head'], gaze: null as LiveState['gaze'] };
+  /** Absolute head pose of the primary face (yaw 0.5 = facing the camera), or null. */
+  private pose: { yaw: number; pitch: number } | null = null;
   private tickTimes: number[] = [];
   private lastLiveEmit = 0;
 
@@ -162,8 +150,8 @@ export class ProctorEngine {
       open: (type, message, meta) => this.open(type, message, meta),
       instant: (type, message, meta) => this.instant(type, message, meta),
     });
-    // first identity check ~4s after start, then every IDENTITY_EVERY_MS
-    this.lastIdentityRun = performance.now() - IDENTITY_EVERY_MS + 4000;
+    // first identity sample ~2 s after start, once the camera has settled
+    this.lastIdentityRun = performance.now() - IDENTITY_SAMPLE_MS + 2000;
   }
 
   // ---------------------------------------------------------------- events
@@ -224,10 +212,27 @@ export class ProctorEngine {
     this.tracker.closeAll(now);
     this.persistent.forEach((h) => h.end(now));
     this.persistent = [];
+    this.screenStopped?.end(now);
+    this.screenStopped = null;
     this.cleanups.forEach((fn) => fn());
     this.cleanups = [];
     this.audio?.close();
     this.audio = null;
+  }
+
+  /**
+   * Screen sharing required by the exam: 'stopped' opens a "screen sharing stopped" incident
+   * (a violation) that stays open until the screen is shared again.
+   */
+  setScreenShare(state: 'shared' | 'stopped') {
+    this.live.screenShared = state === 'shared';
+    if (!this.running) return;
+    if (state === 'stopped' && !this.screenStopped) {
+      this.screenStopped = this.open('screen_share_stopped', 'Candidate stopped sharing their screen');
+    } else if (state === 'shared' && this.screenStopped) {
+      this.screenStopped.end(Date.now());
+      this.screenStopped = null;
+    }
   }
 
   getLive(): LiveState {
@@ -270,40 +275,60 @@ export class ProctorEngine {
     this.tickTimes = [...this.tickTimes.filter((t) => ts - t < 1000), ts];
     this.live.fps = this.tickTimes.length;
 
+    // Camera turned off (privacy switch or shutter that mutes it), disconnected, or taken by
+    // another app. It counts as a violation, and the exam stays hidden until video returns.
     const track = this.stream.getVideoTracks()[0];
-    const cameraOk = !!track && track.readyState === 'live' && !track.muted;
-    this.cond('camera_lost', 'camera_lost', !cameraOk, now, { minMs: 1500, message: 'Camera stopped sending video (unplugged, disabled or taken by another app)' });
+    const cameraOk = !!track && track.readyState === 'live' && !track.muted && track.enabled;
+    this.cond('camera_lost', 'camera_lost', !cameraOk, now, {
+      minMs: 1500,
+      message: !track || track.readyState === 'ended'
+        ? 'Camera stopped sending video (turned off, unplugged or taken by another app)'
+        : 'Camera turned off (privacy switch or shutter) — no video',
+    });
 
     this.sampleAudio(now);
 
     if (!cameraOk || v.readyState < 2 || !v.videoWidth) {
+      this.faceBox = null;
+      this.noFaceSince ??= ts;
       this.emitLive(now);
       return;
     }
 
-    // --- camera integrity
-    const f = this.frame.analyze(v);
-    this.live.brightness = Math.round(f.brightness);
-    const blocked = f.brightness < 18 || f.contrast < 6;
-    this.cond('camera_blocked', 'camera_blocked', blocked, now, { minMs: 2000, message: `Camera view is dark or uniform (brightness ${Math.round(f.brightness)}/255)` });
-    this.cond('low_light', 'low_light', !blocked && f.brightness < 50, now, { minMs: 5000, releaseMs: 3000, message: `Lighting too low (brightness ${Math.round(f.brightness)}/255)` });
-    // A covered camera is one incident (camera_blocked), not also "frozen" and "not in frame".
-    this.cond('frozen_frame', 'frozen_frame', !document.hidden && !blocked && f.change < 0.05, now, { minMs: 4000, message: 'Camera image has not changed at all — possible frozen or fake feed' });
-
-    // --- face mesh every tick (first: object checks use the face position)
+    // --- face mesh every tick (first: object and cover checks use it)
     const fr = this.models.face.detectForVideo(v, ts);
     const faces = fr.faceLandmarks.length;
     if (faces > 0) {
       const lm = fr.faceLandmarks[this.primaryFace(fr.faceLandmarks)];
       const xs = lm.map((p) => p.x), ys = lm.map((p) => p.y);
       this.faceBox = { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
+      this.lastFace = { box: this.faceBox, at: ts };
+      if (this.noFaceSince !== null && ts - this.noFaceSince >= IDENTITY_GAP_RESET_MS) this.identitySamples = [];
+      this.noFaceSince = null;
     } else {
       this.faceBox = null;
+      this.noFaceSince ??= ts;
     }
+
+    // --- camera integrity
+    const f = this.frame.analyze(v);
+    this.live.brightness = Math.round(f.brightness);
+    const blocked = isBlocked(f, faces > 0);
+    this.cond('camera_blocked', 'camera_blocked', blocked, now, {
+      minMs: 2000,
+      message: f.brightness < 18
+        ? `Camera view is dark — covered or turned off (brightness ${Math.round(f.brightness)}/255)`
+        : 'Camera view is blank or featureless — covered or showing a "camera off" picture',
+      meta: { brightness: Math.round(f.brightness), contrast: Math.round(f.contrast * 10) / 10, detail: Math.round(f.detail * 100) / 100 },
+    });
+    this.cond('low_light', 'low_light', !blocked && f.brightness < 50, now, { minMs: 5000, releaseMs: 3000, message: `Lighting too low (brightness ${Math.round(f.brightness)}/255)` });
+    // A covered camera is one incident (camera_blocked), not also "frozen" and "not in frame".
+    this.cond('frozen_frame', 'frozen_frame', !document.hidden && !blocked && f.change < 0.05, now, { minMs: 4000, message: 'Camera image has not changed at all — possible frozen or fake feed' });
 
     // --- periodic heavier models (objects and hands never share a tick)
     let ranObjects = false;
-    if (ts - this.lastObjectRun >= OBJECT_EVERY_MS) {
+    const phoneSuspected = this.phone.seen(ts, PHONE_RECHECK_MS) && !this.objectsOn.phone;
+    if (ts - this.lastObjectRun >= (phoneSuspected ? 0 : OBJECT_EVERY_MS)) {
       this.lastObjectRun = ts;
       ranObjects = true;
       this.detectObjects(ts, now);
@@ -365,9 +390,29 @@ export class ProctorEngine {
       message: "Speech heard while the candidate's mouth was not moving — possibly another person, a phone call or a recording",
     });
 
-    if (this.reference && !this.identityBusy && faces > 0 && ts - this.lastIdentityRun >= IDENTITY_EVERY_MS) {
-      void this.checkIdentity();
+    // Only while the face is turned to the camera: a profile or a head bent over the keyboard
+    // is not a fair comparison with the enrolled photo. "Turned to the camera" is judged both
+    // against the candidate's calibrated pose and in absolute terms (nose near the middle of
+    // the face): someone else's face has different proportions, so against the candidate's
+    // calibration alone it can look turned and would never be compared.
+    // Also skipped while talking or with a hand over the face: on the candidate's own webcam
+    // frames, most poor matches were taken mid-sentence.
+    const p = this.pose;
+    const facingCamera = w.head === 'center' || (!!p && Math.abs(p.yaw - 0.5) <= 0.2 && p.pitch <= 0.6);
+    const fairView = facingCamera && !this.live.talking && !handNear;
+    if (this.reference && !this.identityBusy && faces > 0 && fairView && ts - this.lastIdentityRun >= IDENTITY_SAMPLE_MS) {
+      void this.sampleIdentity();
     }
+    // Updated every tick (not only when a sample lands) so the incident's end time is when the
+    // candidate was recognised again.
+    const shown = this.identityBest;
+    this.cond('identity', 'identity_mismatch', this.identityOn, now, {
+      minMs: 0,
+      releaseMs: 0,
+      message: `Face does not match the enrolled photo (closest distance ${shown.toFixed(2)} over ${IDENTITY_WINDOW_MS / 1000} s, threshold ${MATCH_THRESHOLD})`,
+      confidence: Math.min(1, (shown - MATCH_THRESHOLD) / 0.3 + 0.5),
+      meta: { distance: shown },
+    });
 
     const oi = this.openImages;
     if (this.models.openImages && !oi.busy && ts - oi.last >= OPEN_IMAGES_EVERY_MS) {
@@ -401,6 +446,7 @@ export class ProctorEngine {
     const yaw = (lm[LM.noseTip].x - lm[LM.cheekR].x) / width;
     const eyeY = (lm[LM.eyeOuterR].y + lm[LM.eyeOuterL].y) / 2;
     const pitch = (lm[LM.noseTip].y - eyeY) / (lm[LM.chin].y - eyeY || 1e-6);
+    this.pose = { yaw, pitch };
 
     if (!this.baseline && faces === 1) {
       this.calibration.yaw.push(yaw);
@@ -464,6 +510,7 @@ export class ProctorEngine {
     this.jaw = [];
     this.mouthStill = false;
     this.watch = { sideways: false, gazeAway: false, head: null, gaze: null };
+    this.pose = null;
     // 'looking_away' is not cleared here: a face turned out of view continues the same look-away.
     for (const [key, type] of [
       ['looking_down', 'looking_away'], ['eyes_closed', 'eyes_closed'], ['talking', 'talking'],
@@ -483,9 +530,7 @@ export class ProctorEngine {
       dets.filter(pred).sort((a, b) => b.score - a.score)[0];
 
     const persons = dets.filter((d) => d.label === 'person' && d.score >= 0.5).length;
-    // Low threshold on purpose: phone sightings are fused with the Open Images
-    // model (see Sightings); a single hit raises an incident only from 40%.
-    const phone = best((d) => (d.label === 'cell phone' && d.score >= 0.25) || (d.label === 'remote' && d.score >= 0.4));
+    const phone = bestCocoPhone(res.detections);
     // Books on a desk typically score 0.35–0.45; it must also persist for ~2 s (see below).
     const book = best((d) => d.label === 'book' && d.score >= 0.35);
     const device = best((d) => (d.label === 'laptop' || d.label === 'tv') && d.score >= 0.5);
@@ -499,8 +544,11 @@ export class ProctorEngine {
     this.delta.objectChecks++;
     if (phone) {
       this.delta.phoneSeen++;
-      this.phone.add(ts, phone.score, 'coco', undefined, this.besideHead(phone.box));
+      const nearHead = besideHead(phone.box, this.faceForPhone(ts), this.video.videoWidth, this.video.videoHeight);
+      this.phone.add(ts, phone.score, 'coco', undefined, nearHead);
+      if (nearHead) this.openImages.headWanted = true;
     }
+    this.zoomPhone(ts);
 
     const opts = (d: (typeof dets)[number] | undefined, what: string, minMs: number): ConditionOptions => ({
       minMs,
@@ -528,27 +576,28 @@ export class ProctorEngine {
     this.hands = { at: ts, nearFace, landmarks: res.landmarks };
   }
 
-  private async checkIdentity() {
+  private async sampleIdentity() {
     this.identityBusy = true;
     this.lastIdentityRun = performance.now();
     try {
-      const descriptors = await describeFaces(this.video);
-      if (!this.running || !descriptors.length || !this.reference) return;
-      const dist = bestMatch(descriptors, this.reference)!;
-      const mismatch = dist > MATCH_THRESHOLD;
+      // The face compared is the one the face mesh is tracking at that moment: a face-like
+      // pattern elsewhere in view (a poster, a covered lens, an empty room) is never compared.
+      const box = this.faceBox;
+      if (!box || !this.reference) return;
+      const descriptor = await describeTrackedFace(this.video, box);
+      if (!this.running || !descriptor || !this.reference) return;
+      const t = performance.now();
+      const dist = faceDistance(descriptor, this.reference);
+      this.identitySamples = [...this.identitySamples.filter((s) => t - s.t <= IDENTITY_WINDOW_MS), { t, dist }];
       this.delta.identityChecks++;
-      if (mismatch) this.delta.identityMismatches++;
-      this.identityStreak = mismatch ? this.identityStreak + 1 : 0;
-      this.live.identity = mismatch ? 'mismatch' : 'match';
-      this.live.identityDistance = Math.round(dist * 100) / 100;
-      // Two failed checks in a row before raising, to ride out bad angles.
-      this.cond('identity', 'identity_mismatch', this.identityStreak >= 2, Date.now(), {
-        minMs: 0,
-        releaseMs: 0,
-        message: `Face does not match the enrolled photo (distance ${dist.toFixed(2)}, threshold ${MATCH_THRESHOLD})`,
-        confidence: Math.min(1, (dist - MATCH_THRESHOLD) / 0.3 + 0.5),
-        meta: { distance: dist },
-      });
+      if (dist > MATCH_THRESHOLD) this.delta.identityMismatches++;
+
+      // The best recent frame decides, so one blurred frame or a turned head is not a mismatch.
+      const { verdict, best } = identityVerdict(this.identitySamples, t);
+      if (verdict !== 'unknown') this.identityOn = verdict === 'mismatch';
+      this.live.identity = verdict === 'unknown' ? this.live.identity : verdict;
+      this.live.identityDistance = best === null ? null : Math.round(best * 100) / 100;
+      this.identityBest = best ?? dist;
     } catch (err) {
       console.warn('[proctor] identity check failed', err);
     } finally {
@@ -560,10 +609,14 @@ export class ProctorEngine {
   private async checkOpenImages(face: NormalizedLandmark[] | null, hands: NormalizedLandmark[][]) {
     const oi = this.openImages;
     // Whole frame and hands come round most often: that is where a phone appears first.
-    const order: OIPass[] = ['frame', 'hands', 'head', 'frame', 'hands', 'ears'];
+    const order: readonly OIPass[] = OI_ORDER;
     const possible = (p: OIPass) => (p === 'head' || p === 'ears' ? !!face : p === 'hands' ? hands.length > 0 : true);
     let pass: OIPass = 'frame';
-    for (let i = 0; i < order.length; i++) {
+    // A phone sighting near the head is waiting for the headphone check: look at the head now.
+    if (oi.headWanted && face) {
+      pass = 'head';
+      oi.headWanted = false;
+    } else for (let i = 0; i < order.length; i++) {
       const at = (oi.next + i) % order.length;
       if (possible(order[at])) {
         pass = order[at];
@@ -579,9 +632,11 @@ export class ProctorEngine {
       c.width = 320;
       c.height = Math.round((v.videoHeight / v.videoWidth) * 320);
       c.getContext('2d')!.drawImage(v, 0, 0, c.width, c.height);
+      const frameAt = performance.now();
       const { hits } = await this.models.openImages!.detect(pass, v, face, hands);
       if (!this.running) return;
       const t = performance.now();
+      oi.checked[pass] = frameAt;
       const snapshot = hits.length ? c.toDataURL('image/jpeg', 0.6) : undefined;
       for (const h of hits) {
         if (h.label === 'phone') {
@@ -598,27 +653,27 @@ export class ProctorEngine {
     }
   }
 
-  /** Whether a COCO box (pixels) is centred around the head: on it or just beside it, where ear-cups are. */
-  private besideHead(box?: { originX: number; originY: number; width: number; height: number }) {
-    const f = this.faceBox;
-    const v = this.video;
-    if (!f || !box || !v.videoWidth) return false;
-    const cx = (box.originX + box.width / 2) / v.videoWidth;
-    const cy = (box.originY + box.height / 2) / v.videoHeight;
-    const w = f.x1 - f.x0, h = f.y1 - f.y0;
-    return cx > f.x0 - 0.7 * w && cx < f.x1 + 0.7 * w && cy > f.y0 - 0.3 * h && cy < f.y1 + 0.2 * h;
+  /** The face now, or where it was up to 3 s ago (a phone held in front of it hides it). */
+  private faceForPhone(ts: number) {
+    return this.faceBox ?? (this.lastFace && ts - this.lastFace.at < 3000 ? this.lastFace.box : null);
+  }
+
+  /** One zoomed look for a phone with the COCO model (see heldObjects.ts). */
+  private zoomPhone(ts: number) {
+    const hands = ts - this.hands.at < 1500 ? this.hands.landmarks : [];
+    const { turn, hits } = zoomedPhone(this.models.objects, this.video, this.zoomCanvas, ts, this.zoomTurn, this.faceForPhone(ts), hands);
+    this.zoomTurn = turn;
+    for (const h of hits) {
+      this.delta.phoneSeen++;
+      this.phone.add(ts, h.score, 'coco', undefined, h.nearHead);
+      if (h.nearHead) this.openImages.headWanted = true;
+    }
   }
 
   /** Turns fused phone / headphone sightings into incidents. Runs every tick so they also release. */
   private updateHeldObjects(ts: number, now: number) {
-    // Large over-ear headphones can look like a phone to the COCO model. A COCO "phone"
-    // around the head waits briefly for the Open Images model, which knows both: if it sees
-    // headphones and no phone, the sighting is dropped. Elsewhere a phone counts at once.
-    const headphonesSeen = this.headphones.seen(ts, 3000);
-    const phoneConfirmed = this.phone.seen(ts, 3000, 'coco');
-    const phone = this.phone.state(ts, (h) =>
-      !!h.nearHead && (ts - h.t < NEAR_HEAD_HOLD_MS || (headphonesSeen && !phoneConfirmed)));
-    const hp = this.headphones.state(ts);
+    // A COCO "phone" around the head waits for the headphone check (see heldObjectState).
+    const { phone, headphones: hp } = heldObjectState(this.phone, this.headphones, ts, this.models.openImages ? this.openImages.checked : null, !!this.faceBox);
     this.objectsOn = { phone: phone.on, headphones: hp.on };
     this.cond('phone_detected', 'phone_detected', phone.on, now, {
       minMs: 0,
@@ -651,8 +706,15 @@ export class ProctorEngine {
     }
   }
 
+  private lastActiveKey = '';
+
   private emitLive(now: number) {
-    if (this.cb.onLive && now - this.lastLiveEmit >= LIVE_EVERY_MS) {
+    if (!this.cb.onLive) return;
+    // At once when an incident starts or ends (the exam screen locks and reopens on some),
+    // otherwise twice a second.
+    const key = this.tracker.activeTypes().join(',');
+    if (key !== this.lastActiveKey || now - this.lastLiveEmit >= LIVE_EVERY_MS) {
+      this.lastActiveKey = key;
       this.lastLiveEmit = now;
       this.cb.onLive(this.getLive());
     }

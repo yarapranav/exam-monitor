@@ -163,7 +163,7 @@ export function loadFaceApi(): Promise<void> {
     const uri = '/models/face-api';
     await Promise.all([
       faceapi.nets.tinyFaceDetector.loadFromUri(uri),
-      faceapi.nets.faceLandmark68TinyNet.loadFromUri(uri),
+      faceapi.nets.faceLandmark68Net.loadFromUri(uri),
       faceapi.nets.faceRecognitionNet.loadFromUri(uri),
     ]);
   })();

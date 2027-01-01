@@ -37,7 +37,7 @@ if (!existsSync(join(modelsDir, 'oiv4-ssd-mobilenet-v2.onnx'))) {
 
 // 2. face-api models (identity verification)
 const faceApiSrc = join(root, 'node_modules', '@vladmandic', 'face-api', 'model');
-const wanted = ['tiny_face_detector_model', 'face_landmark_68_tiny_model', 'face_recognition_model'];
+const wanted = ['tiny_face_detector_model', 'face_landmark_68_model', 'face_recognition_model'];
 if (existsSync(faceApiSrc)) {
   for (const f of readdirSync(faceApiSrc)) {
     const dest = join(faceApiDir, f);

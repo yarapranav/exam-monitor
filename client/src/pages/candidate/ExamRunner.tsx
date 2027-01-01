@@ -8,6 +8,7 @@ import type { AutoReason, CandidateSession } from '../../types';
 import AssessmentView from './AssessmentView';
 import { CandidateHeader } from './CandidateHome';
 import SystemCheck, { requestMedia, type CheckResult } from './SystemCheck';
+import { ScreenShareError, isLive, requestScreenShare, screenShareSupported } from '../../proctoring/screen';
 
 type N = 1 | 2;
 type Phase =
@@ -74,7 +75,7 @@ const RULES: { icon: IconName; text: string }[] = [
   { icon: 'user', text: 'Sit alone in a quiet, well-lit room facing the camera. Leaving the camera view for 4 seconds or more counts as a violation.' },
   { icon: 'alert', text: 'Phones, headphones or earphones, books, notes, second screens and other people are not allowed.' },
   { icon: 'eye', text: 'Keep your eyes on the screen. Looking away for 2 seconds or more is a warning, and every 5 warnings count as one violation.' },
-  { icon: 'monitor', text: 'Stay on this tab in fullscreen. Switching tabs or windows, or leaving fullscreen, is recorded.' },
+  { icon: 'monitor', text: 'Stay on this tab in full screen. Switching tabs or windows, or leaving full screen, is recorded.' },
   { icon: 'x', text: 'Copy, paste, right-click and developer shortcuts are disabled and logged.' },
   { icon: 'flag', text: 'Serious violations are counted. Reaching the limit submits the assessment automatically.' },
   { icon: 'clock', text: 'Each assessment is timed and is submitted automatically when the time runs out.' },
@@ -103,6 +104,7 @@ function Intro({ session, onContinue }: { session: CandidateSession; onContinue:
             <li key={r.text} className="flex gap-3 px-5 py-3 text-sm text-neutral-800">
               <Icon name={r.icon} className="mt-0.5 h-4 w-4 shrink-0 text-neutral-500" />
               <span>
+                {r.icon === 'monitor' && session.exam.require_screen_share && 'You share your entire screen during each assessment; screenshots of it are taken for the examiner, and stopping the share counts as a violation. '}
                 {r.text}
                 {r.icon === 'flag' && session.exam.max_violations > 0 && <strong className="font-semibold"> Limit: {session.exam.max_violations} per assessment.</strong>}
               </span>
@@ -110,10 +112,12 @@ function Intro({ session, onContinue }: { session: CandidateSession; onContinue:
           ))}
         </ul>
         <div className="border-t border-neutral-200 bg-neutral-50 px-5 py-4">
-          <label className="flex items-start gap-3 text-sm text-neutral-800">
-            <input type="checkbox" className="mt-0.5 h-4 w-4 accent-neutral-950" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
-            I have read the rules and consent to camera, microphone and screen-activity monitoring during the assessments.
-          </label>
+          <div className="flex items-start gap-3 text-sm text-neutral-800">
+            <input id="consent" name="consent" type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-neutral-950" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
+            <label htmlFor="consent">
+              I have read the rules and consent to camera, microphone and screen monitoring{session.exam.require_screen_share ? ', including screenshots of my shared screen,' : ''} during the assessments.
+            </label>
+          </div>
           <button className="btn-primary btn-lg mt-4 w-full sm:w-auto" disabled={!agreed} onClick={onContinue}>
             Continue to system check <Icon name="chevronRight" />
           </button>
@@ -123,27 +127,144 @@ function Intro({ session, onContinue }: { session: CandidateSession; onContinue:
   );
 }
 
-function Ready({ session, n, resume, onStart, error }: { session: CandidateSession; n: N; resume: boolean; onStart: () => void; error: string }) {
+type FsElement = HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void };
+const fullscreenSupported = () => document.fullscreenEnabled !== false || !!(document.documentElement as FsElement).webkitRequestFullscreen;
+
+/** Enters full screen. Must run directly in a click handler (browsers require a user action). */
+async function enterFullscreen(): Promise<boolean> {
+  const el = document.documentElement as FsElement;
+  try {
+    if (el.requestFullscreen) await el.requestFullscreen({ navigationUI: 'hide' });
+    else await el.webkitRequestFullscreen?.();
+  } catch { /* reported below */ }
+  return !!document.fullscreenElement;
+}
+
+function StepRow({ n, title, text, done, doneText, action, error }: {
+  n: number; title: string; text: string; done: boolean; doneText: string; action: ReactNode; error?: string;
+}) {
+  return (
+    <li className="flex gap-4 px-5 py-4 text-left">
+      <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full border text-[13px] font-semibold ${done ? 'border-neutral-950 bg-neutral-950 text-white' : 'border-neutral-400 text-neutral-700'}`}>
+        {done ? <Icon name="check" className="h-3.5 w-3.5" strokeWidth={3} /> : n}
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="text-sm font-semibold text-neutral-950">{title}</div>
+        <p className="mt-0.5 text-[13px] text-neutral-600">{done ? doneText : text}</p>
+        {error && <div className="mt-2"><Alert>{error}</Alert></div>}
+        {!done && <div className="mt-3">{action}</div>}
+      </div>
+    </li>
+  );
+}
+
+function Ready({ session, n, resume, screen, onScreen, onStart, error }: {
+  session: CandidateSession; n: N; resume: boolean; screen: MediaStream | null;
+  onScreen: (s: MediaStream) => void; onStart: () => void; error: string;
+}) {
   const a = session.assessments[n - 1];
+  const needScreen = session.exam.require_screen_share;
   const [busy, setBusy] = useState(false);
+  const [fullscreen, setFullscreen] = useState(!!document.fullscreenElement);
+  const [fsError, setFsError] = useState('');
+  const [shareError, setShareError] = useState('');
+  const [sharing, setSharing] = useState(false);
+  const [, rerender] = useState(0);
+  const canFullscreen = fullscreenSupported();
+  const screenOk = !needScreen || isLive(screen);
+
+  useEffect(() => {
+    const onFs = () => setFullscreen(!!document.fullscreenElement);
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+  // Re-render when the candidate stops the share from the browser's own bar.
+  useEffect(() => {
+    const track = screen?.getVideoTracks()[0];
+    if (!track) return;
+    const onEnded = () => rerender((x) => x + 1);
+    track.addEventListener('ended', onEnded);
+    return () => track.removeEventListener('ended', onEnded);
+  }, [screen]);
+
+  const share = async () => {
+    setShareError('');
+    setSharing(true);
+    try {
+      onScreen(await requestScreenShare());
+    } catch (e) {
+      setShareError(e instanceof ScreenShareError ? e.message : (e as Error).message);
+    } finally {
+      setSharing(false);
+    }
+  };
+
+  const goFullscreen = async () => {
+    setFsError('');
+    if (!(await enterFullscreen())) {
+      setFsError('The browser did not switch to full screen. Click "Enter full screen" again and allow full screen if the browser asks.');
+    }
+  };
+
+  const fsOk = fullscreen || !canFullscreen;
+  const ready = screenOk && fsOk;
+  let step = 0;
+
   return (
     <div className="mx-auto max-w-xl">
-      <section className="card p-8 text-center">
-        <div className="section-label">Part {n} of 2</div>
-        <h1 className="mt-2 text-2xl font-semibold tracking-tight text-neutral-950">{a?.title}</h1>
-        <div className="mt-4 flex justify-center gap-6 text-sm text-neutral-700">
-          <span className="inline-flex items-center gap-1.5"><Icon name="list" /> {plural(a?.question_count, 'question')}</span>
-          <span className="inline-flex items-center gap-1.5"><Icon name="clock" /> {plural(a?.duration_minutes, 'minute')}</span>
+      <section className="card overflow-hidden">
+        <div className="px-8 pt-8 text-center">
+          <div className="section-label">Part {n} of 2</div>
+          <h1 className="mt-2 text-2xl font-semibold tracking-tight text-neutral-950">{a?.title}</h1>
+          <div className="mt-4 flex justify-center gap-6 text-sm text-neutral-700">
+            <span className="inline-flex items-center gap-1.5"><Icon name="list" /> {plural(a?.question_count, 'question')}</span>
+            <span className="inline-flex items-center gap-1.5"><Icon name="clock" /> {plural(a?.duration_minutes, 'minute')}</span>
+          </div>
+          <p className="mx-auto mt-4 max-w-sm text-sm text-neutral-600">
+            {resume ? 'Your timer kept running while you were away.' : 'The timer starts when you press Start.'} Complete these steps first:
+          </p>
         </div>
-        <p className="mx-auto mt-6 max-w-sm text-sm text-neutral-600">
-          {resume
-            ? 'Your timer kept running while you were away. The assessment reopens in fullscreen.'
-            : 'The timer starts when you press start. The assessment opens in fullscreen and is submitted automatically when time runs out.'}
-        </p>
-        {error && <div className="mt-6 text-left"><Alert>{error}</Alert></div>}
-        <button className="btn-primary btn-lg mt-6 min-w-[220px]" disabled={busy && !error} onClick={() => { setBusy(true); onStart(); }}>
-          <Icon name="maximize" /> {busy && !error ? 'Starting…' : resume ? `Resume Assessment ${n}` : `Start Assessment ${n}`}
-        </button>
+        <ol className="mt-6 divide-y divide-neutral-100 border-y border-neutral-200">
+          {needScreen && (
+            <StepRow
+              n={++step}
+              title="Share your entire screen"
+              text={screenShareSupported()
+                ? 'In the browser window that opens, choose "Entire screen", then select Share. Screenshots of your screen are taken during the assessment.'
+                : 'This browser cannot share the screen. Use Chrome or Edge on a computer.'}
+              done={screenOk}
+              doneText="Entire screen shared. Keep sharing until you submit; stopping counts as a violation."
+              error={shareError}
+              action={
+                <button className="btn-secondary" onClick={() => void share()} disabled={sharing || !screenShareSupported()}>
+                  <Icon name="monitor" /> {sharing ? 'Waiting for the browser…' : 'Share entire screen'}
+                </button>
+              }
+            />
+          )}
+          <StepRow
+            n={++step}
+            title="Enter full screen"
+            text={canFullscreen
+              ? 'The assessment runs in full screen. Leaving full screen during the assessment is recorded.'
+              : 'Full screen is not available in this browser. This is recorded for the examiner.'}
+            done={fsOk}
+            doneText={fullscreen ? 'Full screen is on.' : 'Full screen is not available in this browser.'}
+            error={fsError}
+            action={
+              <button className="btn-secondary" onClick={() => void goFullscreen()} disabled={!screenOk}>
+                <Icon name="maximize" /> Enter full screen
+              </button>
+            }
+          />
+        </ol>
+        <div className="px-8 py-6 text-center">
+          {error && <div className="mb-4 text-left"><Alert>{error}</Alert></div>}
+          <button className="btn-primary btn-lg min-w-[240px]" disabled={!ready || (busy && !error)} onClick={() => { setBusy(true); onStart(); }}>
+            {busy && !error ? 'Starting…' : resume ? `Resume Assessment ${n}` : `Start Assessment ${n}`} <Icon name="chevronRight" />
+          </button>
+          {!ready && <p className="mt-2 text-xs text-neutral-500">Complete the steps above to start.</p>}
+        </div>
       </section>
     </div>
   );
@@ -221,11 +342,13 @@ export default function ExamRunner() {
   const [session, setSession] = useState<CandidateSession | null>(null);
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' });
   const [stream, setStream] = useState<MediaStream | null>(null);
+  const [screen, setScreen] = useState<MediaStream | null>(null);
   const [offset, setOffset] = useState(0);
-  const [mismatch, setMismatch] = useState<number | null>(null);
   const [error, setError] = useState('');
   const streamRef = useRef<MediaStream | null>(null);
   streamRef.current = stream;
+  const screenRef = useRef<MediaStream | null>(null);
+  screenRef.current = screen;
 
   const applySession = useCallback((s: CandidateSession) => {
     setSession(s);
@@ -241,14 +364,24 @@ export default function ExamRunner() {
   const stopStream = useCallback(() => {
     streamRef.current?.getTracks().forEach((t) => t.stop());
     setStream(null);
+    screenRef.current?.getTracks().forEach((t) => t.stop());
+    setScreen(null);
+  }, []);
+
+  const replaceScreen = useCallback((s: MediaStream) => {
+    if (screenRef.current !== s) screenRef.current?.getTracks().forEach((t) => t.stop());
+    setScreen(s);
   }, []);
 
   useEffect(() => {
     fetchSession().then((s) => setPhase(phaseFor(s))).catch((e) => setError(e.message));
   }, [fetchSession]);
 
-  // Release the camera when leaving the page.
-  useEffect(() => () => streamRef.current?.getTracks().forEach((t) => t.stop()), []);
+  // Release the camera and the screen share when leaving the page.
+  useEffect(() => () => {
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    screenRef.current?.getTracks().forEach((t) => t.stop());
+  }, []);
 
   const onChecked = async (n: N, mode: 'enroll' | 'verify', s: MediaStream, r: CheckResult) => {
     setStream(s);
@@ -259,16 +392,13 @@ export default function ExamRunner() {
       } catch (e) {
         setError((e as Error).message);
       }
-    } else {
-      setMismatch(r.verified ? null : r.distance ?? 1);
     }
     setPhase({ kind: 'ready', n });
   };
 
+  // Screen sharing and full screen were set up on the Ready page, each with its own click.
   const start = async (n: N) => {
     setError('');
-    // Must be the first call in the click handler so the user gesture still counts.
-    try { await document.documentElement.requestFullscreen(); } catch { /* recorded as fullscreen_exit */ }
     try {
       applySession(await api.post<CandidateSession>(`/candidate/sessions/${sessionId}/start`, { assessment: n }));
       setPhase({ kind: 'assessment', n });
@@ -280,7 +410,6 @@ export default function ExamRunner() {
   const onSubmitted = useCallback((s: CandidateSession) => {
     applySession(s);
     stopStream(); // no monitoring during the break
-    setMismatch(null);
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
     setPhase(s.status === 'break' ? { kind: 'break' } : { kind: 'done' });
   }, [applySession, stopStream]);
@@ -302,7 +431,8 @@ export default function ExamRunner() {
         n={phase.n}
         stream={stream}
         offset={offset}
-        preflightMismatch={mismatch}
+        screen={screen}
+        onScreen={replaceScreen}
         onSubmitted={onSubmitted}
         onReconnect={reconnect}
       />
@@ -322,7 +452,15 @@ export default function ExamRunner() {
         />
       )}
       {phase.kind === 'ready' && (
-        <Ready session={session} n={phase.n} resume={session.status === `a${phase.n}`} error={error} onStart={() => void start(phase.n)} />
+        <Ready
+          session={session}
+          n={phase.n}
+          resume={session.status === `a${phase.n}`}
+          screen={screen}
+          onScreen={replaceScreen}
+          error={error}
+          onStart={() => void start(phase.n)}
+        />
       )}
       {phase.kind === 'assessment' && !stream && (
         <div className="mx-auto max-w-md card p-8 text-center">

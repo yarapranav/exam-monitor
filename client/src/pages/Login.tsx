@@ -2,7 +2,8 @@ import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth';
 import Icon, { type IconName } from '../components/Icon';
-import { Alert, Field, Logo } from '../components/ui';
+import { Alert, Logo } from '../components/ui';
+import { validateLogin, type LoginErrors } from '../lib/validation';
 
 // Shown only while developing (npm run dev), never in a deployed build.
 const DEMO = !import.meta.env.DEV ? [] : [
@@ -23,15 +24,26 @@ export default function Login() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  // Field errors appear after the first submit and then update as the candidate types.
+  const [attempted, setAttempted] = useState(false);
+  const fieldErrors: LoginErrors = attempted ? validateLogin(email, password) : {};
 
   const signedIn = (['admin', 'candidate'] as const).flatMap((r) => (users[r] ? [users[r]!] : []));
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    setAttempted(true);
+    const errs = validateLogin(email, password);
+    if (errs.email || errs.password) {
+      setError('');
+      document.getElementById(errs.email ? 'email' : 'password')?.focus();
+      return;
+    }
     setBusy(true);
     setError('');
     try {
-      const u = await login(email, password);
+      const u = await login(email.trim(), password);
       navigate(u.role === 'admin' ? '/admin' : '/candidate', { replace: true });
     } catch (err) {
       setError((err as Error).message);
@@ -60,7 +72,7 @@ export default function Login() {
             ))}
           </ul>
         </div>
-        <p className="text-xs text-neutral-500">Video is analysed in the candidate's browser. Only snapshots and a small live preview reach the examiner.</p>
+        <p className="text-xs text-neutral-500">Video is analysed in the candidate's browser. Only snapshots, a small live preview and screenshots of the shared screen reach the examiner.</p>
       </aside>
 
       <main className="flex items-center justify-center px-6 py-12">
@@ -83,13 +95,37 @@ export default function Login() {
             </div>
           )}
 
-          <form onSubmit={submit} className="mt-8 space-y-4">
-            <Field label="Email address" htmlFor="email">
-              <input id="email" className="input h-10" type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus />
-            </Field>
-            <Field label="Password" htmlFor="password">
-              <input id="password" className="input h-10" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
-            </Field>
+          <form onSubmit={submit} className="mt-8 space-y-4" noValidate>
+            <div>
+              <label className="label" htmlFor="email">Email address</label>
+              <input
+                id="email" name="email" className="input h-10" type="email" inputMode="email" autoComplete="username"
+                value={email} onChange={(e) => setEmail(e.target.value)} autoFocus
+                aria-invalid={!!fieldErrors.email} aria-describedby={fieldErrors.email ? 'email-error' : undefined}
+              />
+              {fieldErrors.email && <p id="email-error" className="mt-1.5 flex items-center gap-1.5 text-[13px] font-medium text-neutral-950"><Icon name="alert" className="h-3.5 w-3.5 shrink-0" />{fieldErrors.email}</p>}
+            </div>
+            <div>
+              <label className="label" htmlFor="password">Password</label>
+              <div className="relative">
+                <input
+                  id="password" name="password" className="input h-10 pr-11" type={showPassword ? 'text' : 'password'} autoComplete="current-password"
+                  value={password} onChange={(e) => setPassword(e.target.value)}
+                  aria-invalid={!!fieldErrors.password} aria-describedby={fieldErrors.password ? 'password-error' : undefined}
+                />
+                <button
+                  type="button"
+                  className="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-md text-neutral-500 hover:text-neutral-950"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  aria-pressed={showPassword}
+                  aria-controls="password"
+                >
+                  <Icon name={showPassword ? 'eyeOff' : 'eye'} className="h-4 w-4" />
+                </button>
+              </div>
+              {fieldErrors.password && <p id="password-error" className="mt-1.5 flex items-center gap-1.5 text-[13px] font-medium text-neutral-950"><Icon name="alert" className="h-3.5 w-3.5 shrink-0" />{fieldErrors.password}</p>}
+            </div>
             {error && <Alert>{error}</Alert>}
             <button className="btn-primary h-10 w-full" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
           </form>

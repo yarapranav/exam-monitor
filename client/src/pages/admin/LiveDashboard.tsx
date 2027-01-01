@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { api, fileUrl, getToken } from '../../api';
+import { api, fileUrl } from '../../api';
 import Icon from '../../components/Icon';
 import { Empty, PageHeader, Segmented, SeverityBadge, Stat, VerdictBadge, useNow } from '../../components/ui';
 import { fmtClock, fmtCountdown } from '../../lib/format';
@@ -70,6 +70,7 @@ function LiveCard({ row, entry, now }: { row: AdminSessionRow; entry?: LiveEntry
             <Signal label="Objects" value={objects.length ? objects.map(cap).join(', ') : 'None'} alert={objects.length > 0} />
             <Signal label="Fullscreen" value={live.fullscreen ? 'Yes' : 'No'} alert={!live.fullscreen} />
             <Signal label="Exam tab" value={live.tabVisible ? 'Active' : 'Hidden'} alert={!live.tabVisible} />
+            {live.screenShared != null && <Signal label="Screen" value={live.screenShared ? 'Shared' : 'Not shared'} alert={!live.screenShared} />}
           </div>
         ) : (
           <p className="mt-3 border-t border-neutral-100 pt-3 text-[13px] text-neutral-500">Waiting for the candidate’s device…</p>
@@ -111,7 +112,7 @@ export default function LiveDashboard() {
 
   useEffect(() => {
     load();
-    const es = new EventSource(`/api/admin/live?token=${encodeURIComponent(getToken('admin') || '')}`);
+    const es = new EventSource('/api/admin/live');
     es.onopen = () => setConnected(true);
     es.onerror = () => setConnected(false);
     es.addEventListener('snapshot', (e) => {

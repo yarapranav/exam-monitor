@@ -5,6 +5,7 @@ import type { Role } from './types';
 import { PageLoading } from './components/ui';
 import ErrorBoundary from './components/ErrorBoundary';
 import Login from './pages/Login';
+import NotFound from './pages/NotFound';
 import AdminLayout from './pages/admin/AdminLayout';
 import LiveDashboard from './pages/admin/LiveDashboard';
 import Exams from './pages/admin/Exams';
@@ -44,13 +45,14 @@ export default function App() {
         <Route path="candidates" element={<Candidates />} />
         <Route path="results" element={<Results />} />
         <Route path="results/:id" element={<Report />} />
+        <Route path="*" element={<NotFound />} />
       </Route>
       <Route path="/candidate" element={<RequireRole role="candidate"><CandidateHome /></RequireRole>} />
       <Route
         path="/candidate/exam/:sessionId"
         element={<RequireRole role="candidate"><Suspense fallback={<PageLoading />}><ExamRunner /></Suspense></RequireRole>}
       />
-      <Route path="*" element={<Navigate to="/" replace />} />
+      <Route path="*" element={<NotFound />} />
     </Routes>
     </ErrorBoundary>
   );

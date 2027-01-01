@@ -5,8 +5,9 @@ import Icon from '../../components/Icon';
 import { Alert } from '../../components/ui';
 import { AudioMonitor } from '../../proctoring/AudioMonitor';
 import { FrameAnalyzer, captureSnapshot } from '../../proctoring/FrameAnalyzer';
-import { MATCH_THRESHOLD, describeFaces, faceDistance } from '../../proctoring/identity';
-import { loadAllModels, loadFaceLandmarker, warmUpVision } from '../../proctoring/models';
+import { MATCH_THRESHOLD, bestMatch, boxOf, meanDescriptor, sampleFace } from '../../proctoring/identity';
+import { OI_ORDER, besideHead, bestCocoPhone, headphoneSightings, heldObjectState, phoneSightings, zoomedPhone, type OIChecked } from '../../proctoring/heldObjects';
+import { loadAllModels, loadFaceLandmarker, warmUpVision, type VisionModels } from '../../proctoring/models';
 
 export interface CheckResult {
   descriptor?: number[];
@@ -16,6 +17,21 @@ export interface CheckResult {
 }
 
 type Status = 'pending' | 'ok' | 'fail' | 'warn';
+
+// Identity capture: frames sampled for the reference photo and for each later check.
+const SAMPLE_FRAMES = 5;
+const SAMPLE_GAP_MS = 200;
+const MIN_ENROLL_FRAMES = 3;
+
+interface Blocks { phone: boolean; headphones: boolean; others: boolean }
+
+/** Why the next step is blocked, or '' if it is not. */
+function blockReasonFor(b: Blocks): string {
+  if (b.phone) return "A mobile phone is in view. Put it away, out of the camera's view, to continue.";
+  if (b.headphones) return 'Headphones or earphones are in view. Take them off and put them away to continue.';
+  if (b.others) return 'Someone else is in the camera view. Only you may be in frame to continue.';
+  return '';
+}
 
 export async function requestMedia(): Promise<MediaStream> {
   return navigator.mediaDevices.getUserMedia({
@@ -67,8 +83,14 @@ export default function SystemCheck({ mode, reference, heading, onReady }: {
   const [faceDetector, setFaceDetector] = useState<FaceLandmarker | null>(null);
   const [faceError, setFaceError] = useState('');
   const [faces, setFaces] = useState<number | null>(null);
+  // People whose body is in view (COCO), counted as in the exam: someone whose face is turned
+  // away, partly out of frame or further back is still another person.
+  const [persons, setPersons] = useState(0);
   const lastFace = useRef<NormalizedLandmark[] | null>(null);
+  // Where the face last was, for up to 3 s: a phone held up in front of it hides the face itself.
+  const lastSeenFace = useRef<{ box: ReturnType<typeof boxOf>; at: number } | null>(null);
   const [oiDetector, setOiDetector] = useState<OpenImagesDetector | null | 'unavailable'>(null);
+  const [vision, setVision] = useState<VisionModels | null>(null);
   const [held, setHeld] = useState<Record<OILabel, boolean> | null>(null);
   const [peak, setPeak] = useState<Record<OILabel, number>>({ headphones: 0, phone: 0 });
   const [brightness, setBrightness] = useState<number | null>(null);
@@ -120,7 +142,9 @@ export default function SystemCheck({ mode, reference, heading, onReady }: {
     if (modelsState !== 'warming' || !stream || !v) return;
     let live = true;
     loadAllModels()
-      .then(([models]) => warmUpVision(models, v))
+      .then(async ([models]) => {
+        try { await warmUpVision(models, v); } finally { if (live) setVision(models); }
+      })
       .catch((err) => console.warn('[system-check] warm-up failed', err))
       .finally(() => { if (live) setModelsState('ready'); });
     return () => { live = false; };
@@ -160,6 +184,7 @@ export default function SystemCheck({ mode, reference, heading, onReady }: {
       try {
         const found = faceDetector.detectForVideo(v, performance.now()).faceLandmarks;
         lastFace.current = found[0] ?? null;
+        if (found[0]) lastSeenFace.current = { box: boxOf(found[0]), at: performance.now() };
         setFaces(found.length);
         setFaceError('');
       } catch (err) {
@@ -175,56 +200,131 @@ export default function SystemCheck({ mode, reference, heading, onReady }: {
     };
   }, [stream, faceDetector]);
 
-  // Headphones / phone: same rule as the exam engine — one strong sighting, or
-  // two weaker ones close together. `peak` shows the model's raw confidence.
+  // Headphones / phone: the same detectors, views and rule as the exam (heldObjects.ts), so
+  // what this check shows is what the exam would flag. `peak` is the strongest recent model
+  // confidence, shown so thresholds can be judged against a real camera.
   useEffect(() => {
     OpenImagesDetector.load().then((d) => setOiDetector(d ?? 'unavailable'));
   }, []);
   useEffect(() => {
-    if (!stream || !oiDetector || oiDetector === 'unavailable') return;
+    if (!stream || !oiDetector) return;
+    const oi = oiDetector === 'unavailable' ? null : oiDetector;
     let running = true;
-    let busy = false;
-    let i = 0;
-    const passes: OIPass[] = ['head', 'frame', 'ears'];
-    const hits: Record<OILabel, { t: number; score: number }[]> = { headphones: [], phone: [] };
-    const recentBest: Record<OILabel, { t: number; score: number }[]> = { headphones: [], phone: [] };
-    const t = window.setInterval(async () => {
+    let oiBusy = false;
+    let oiTurn = 0;
+    let zoomTurn = 0;
+    let hands: NormalizedLandmark[][] = [];
+    let handsAt = -Infinity;
+    let personRuns: number[] = [];
+    const checked: OIChecked = {};
+    let headWanted = false; // a COCO phone near the head waits for the headphone check
+    const canvas = document.createElement('canvas');
+    const phone = phoneSightings();
+    const headphones = headphoneSightings();
+    const recent: Record<OILabel, { t: number; score: number }[]> = { headphones: [], phone: [] };
+    const note = (label: OILabel, t: number, score: number) => { recent[label].push({ t, score }); };
+    const publish = () => {
+      if (!running) return;
+      const now = performance.now();
+      const state = heldObjectState(phone, headphones, now, oi ? checked : null, !!lastFace.current);
+      const nextPeak = { headphones: 0, phone: 0 };
+      for (const label of ['headphones', 'phone'] as OILabel[]) {
+        recent[label] = recent[label].filter((h) => now - h.t < 6000);
+        nextPeak[label] = Math.max(0, ...recent[label].map((h) => h.score));
+      }
+      // Headphones are detected as in the exam (two sightings within 8 s), but the block lifts
+      // 4 s after the last sighting, so a candidate who has taken them off is not kept waiting.
+      setHeld({ phone: state.phone.on, headphones: state.headphones.on && headphones.seen(now, 4000) });
+      setPeak(nextPeak);
+    };
+    const frame = () => {
       const v = videoRef.current;
-      if (!running || busy || !v || v.readyState < 2 || !v.videoWidth) return;
-      busy = true;
+      return running && v && v.readyState >= 2 && v.videoWidth ? v : null;
+    };
+
+    // COCO on the whole frame plus one enlarged view, and hand positions: about twice a second.
+    const coco = window.setInterval(() => {
+      const v = frame();
+      if (!v || !vision) return;
+      try {
+        const ts = performance.now();
+        const seen = lastSeenFace.current;
+        const face = boxOf(lastFace.current) ?? (seen && ts - seen.at < 3000 ? seen.box : null);
+        if (vision.hands) {
+          hands = vision.hands.detectForVideo(v, ts).landmarks;
+          handsAt = ts;
+        }
+        const res = vision.objects.detectForVideo(v, ts + 1);
+        // The middle of the last three readings, so one odd frame neither blocks nor clears the check.
+        const bodies = res.detections.filter((d) => d.categories[0]?.categoryName === 'person' && d.categories[0].score >= 0.5).length;
+        personRuns = [...personRuns.slice(-2), bodies];
+        setPersons([...personRuns].sort((a, b) => a - b)[Math.floor(personRuns.length / 2)]);
+        const found = bestCocoPhone(res.detections);
+        if (found) {
+          const nearHead = besideHead(found.box, face, v.videoWidth, v.videoHeight);
+          phone.add(ts, found.score, 'coco', undefined, nearHead);
+          if (nearHead) headWanted = true;
+          note('phone', ts, found.score);
+        }
+        const zoom = zoomedPhone(vision.objects, v, canvas, ts + 1, zoomTurn, face, hands);
+        zoomTurn = zoom.turn;
+        for (const h of zoom.hits) {
+          phone.add(ts, h.score, 'coco', undefined, h.nearHead);
+          if (h.nearHead) headWanted = true;
+          note('phone', ts, h.score);
+        }
+        publish();
+      } catch (err) {
+        console.warn('[system-check] object check failed', err);
+      }
+    }, 450);
+
+    // Open Images (phones and headphones) on the frame, hands, head and ears in rotation.
+    const openImages = window.setInterval(async () => {
+      const v = frame();
+      if (!v || !oi || oiBusy) return;
+      oiBusy = true;
       try {
         const face = lastFace.current;
-        let pass = passes[i++ % passes.length];
-        if (!face && pass !== 'frame') pass = 'frame';
-        const { hits: found, best } = await oiDetector.detect(pass, v, face);
-        const now = performance.now();
-        const next = { headphones: false, phone: false };
-        const nextPeak = { headphones: 0, phone: 0 };
-        for (const label of ['headphones', 'phone'] as OILabel[]) {
-          const windowMs = label === 'phone' ? 4000 : 8000;
-          const mine = found.filter((h) => h.label === label);
-          hits[label] = [...hits[label].filter((h) => now - h.t < windowMs), ...mine.map((h) => ({ t: now, score: h.score }))];
-          next[label] = hits[label].some((h) => h.score >= 0.5) || hits[label].length >= 2;
-          recentBest[label] = [...recentBest[label].filter((h) => now - h.t < 6000), { t: now, score: best[label] }];
-          nextPeak[label] = Math.max(...recentBest[label].map((h) => h.score));
+        const hs = performance.now() - handsAt < 1500 ? hands : [];
+        const possible = (p: OIPass) => (p === 'head' || p === 'ears' ? !!face : p === 'hands' ? hs.length > 0 : true);
+        let pass: OIPass = 'frame';
+        if (headWanted && face) {
+          pass = 'head';
+          headWanted = false;
+        } else for (let i = 0; i < OI_ORDER.length; i++) {
+          const at = (oiTurn + i) % OI_ORDER.length;
+          if (possible(OI_ORDER[at])) { pass = OI_ORDER[at]; oiTurn = at + 1; break; }
         }
-        if (running) {
-          setHeld(next);
-          setPeak(nextPeak);
-        }
+        const frameAt = performance.now();
+        const { hits, best } = await oi.detect(pass, v, face, hs);
+        const t = performance.now();
+        checked[pass] = frameAt;
+        for (const h of hits) (h.label === 'phone' ? phone : headphones).add(t, h.score, h.where);
+        note('phone', t, best.phone);
+        note('headphones', t, best.headphones);
+        publish();
       } catch (err) {
         console.warn('[system-check] object check failed', err);
       } finally {
-        busy = false;
+        oiBusy = false;
       }
-    }, 1000);
-    return () => { running = false; window.clearInterval(t); };
-  }, [stream, oiDetector]);
+    }, 200);
+    return () => { running = false; window.clearInterval(coco); window.clearInterval(openImages); };
+  }, [stream, oiDetector, vision]);
 
   const hasMic = !!stream?.getAudioTracks().length;
   const lightingOk = brightness != null && brightness >= 50;
   const oneFace = faces === 1;
-  const canContinue = !!stream && hasMic && modelsState === 'ready' && lightingOk && oneFace && !busy;
+  const people = Math.max(faces ?? 0, persons);
+  const alone = oneFace && persons <= 1;
+  // A phone, headphones or anyone else in frame blocks the next step until it is resolved.
+  const blocks: Blocks = { phone: !!held?.phone, headphones: !!held?.headphones, others: people > 1 };
+  const blockReason = blockReasonFor(blocks);
+  const canContinue = !!stream && hasMic && modelsState === 'ready' && lightingOk && alone && !blockReason && !busy;
+  // Read again after the frames are captured, in case something changed meanwhile.
+  const blocked = useRef(blocks);
+  blocked.current = blocks;
 
   const capture = async () => {
     const v = videoRef.current;
@@ -234,21 +334,31 @@ export default function SystemCheck({ mode, reference, heading, onReady }: {
     try {
       // MediaPipe (the live check) decides how many people are present; face-api
       // only provides the recognition descriptor of the largest face.
+      if (blockReasonFor(blocked.current)) {
+        setError(blockReasonFor(blocked.current));
+        return;
+      }
       if (faces !== 1) {
         setError(faces ? 'More than one face is visible. Make sure you are alone.' : 'No face found — look straight at the camera.');
         return;
       }
-      const descs = await describeFaces(v);
-      if (!descs.length) {
+      // Several frames about a second apart, always of the face MediaPipe is tracking: the
+      // reference is their average, and a check passes on its best frame.
+      const descs = await sampleFace(v, SAMPLE_FRAMES, SAMPLE_GAP_MS, () => boxOf(lastFace.current));
+      if (blockReasonFor(blocked.current)) {
+        setError(blockReasonFor(blocked.current));
+        return;
+      }
+      if (descs.length < (mode === 'enroll' ? MIN_ENROLL_FRAMES : 1)) {
         setError("Couldn't capture your face clearly. Face the camera directly with your face well lit, then try again.");
         return;
       }
       if (mode === 'enroll') {
         handedOff.current = true;
-        onReady(stream, { descriptor: Array.from(descs[0]), photo: captureSnapshot(v, 480, 0.85) });
+        onReady(stream, { descriptor: meanDescriptor(descs), photo: captureSnapshot(v, 480, 0.85) });
         return;
       }
-      const dist = faceDistance(descs[0], reference ?? []);
+      const dist = bestMatch(descs, reference ?? []) ?? 1;
       if (dist <= MATCH_THRESHOLD) {
         handedOff.current = true;
         onReady(stream, { verified: true, distance: dist });
@@ -260,12 +370,6 @@ export default function SystemCheck({ mode, reference, heading, onReady }: {
     } finally {
       setBusy(false);
     }
-  };
-
-  const continueFlagged = () => {
-    if (!stream) return;
-    handedOff.current = true;
-    onReady(stream, { verified: false, distance: mismatch ?? undefined });
   };
 
   return (
@@ -315,13 +419,13 @@ export default function SystemCheck({ mode, reference, heading, onReady }: {
               <Check status={modelsState === 'ready' ? 'ok' : modelsState === 'error' ? 'fail' : 'pending'} label="Proctoring engine" detail={modelsState === 'loading' ? 'Loading detection models (first time can take a few seconds)…' : modelsState === 'warming' ? 'Preparing detection models…' : modelsState === 'error' ? 'Failed to load — refresh the page' : undefined} />
               <Check status={brightness == null ? 'pending' : lightingOk ? 'ok' : 'fail'} label="Lighting" detail={brightness != null && !lightingOk ? 'Too dark — face a light source' : undefined} />
               <Check
-                status={faceError ? 'fail' : faces == null ? 'pending' : oneFace ? 'ok' : 'fail'}
+                status={faceError ? 'fail' : faces == null ? 'pending' : alone ? 'ok' : 'fail'}
                 label="Only you in frame"
                 detail={
                   faceError ||
                   (faces == null ? 'Loading face detector…'
                     : faces === 0 ? 'No face detected — centre your face in the oval'
-                    : faces > 1 ? `${faces} faces detected — only you may be in frame`
+                    : people > 1 ? `${people} people detected — only you may be in frame`
                     : '1 face detected')
                 }
               />
@@ -333,13 +437,14 @@ export default function SystemCheck({ mode, reference, heading, onReady }: {
                 return (
                   <Check
                     key={label}
-                    // Warn rather than block: a persistent false positive must not lock a candidate out.
-                    status={oiDetector === 'unavailable' || seen ? 'warn' : held == null ? 'pending' : 'ok'}
+                    // Either one blocks the next step until it is put away.
+                    status={seen ? 'fail' : oiDetector === 'unavailable' ? 'warn' : held == null ? 'pending' : 'ok'}
                     label={`No ${what}`}
                     detail={
                       oiDetector === 'unavailable' ? 'Object detector unavailable on this device'
                         : held == null ? 'Checking…'
-                        : seen ? `${what[0].toUpperCase()}${what.slice(1)} detected — remove it (this will be recorded). ${conf}`
+                        : seen && label === 'phone' ? `Mobile phone detected — put it away, out of the camera's view, to continue. ${conf}`
+                        : seen ? `Headphones / earphones detected — take them off and put them away to continue. ${conf}`
                         : conf
                     }
                   />
@@ -362,12 +467,10 @@ export default function SystemCheck({ mode, reference, heading, onReady }: {
           {mismatch != null ? (
             <div className="card space-y-3 border-neutral-950 p-4">
               <Alert tone="warning" title="Face does not match">
-                Your face does not match the photo taken at the start of the exam. Make sure your face is well lit and centred, then try again. Continuing anyway will flag your attempt for review.
+                Your face does not match the photo taken at the start of the exam, so you cannot continue. Only the registered candidate may take this assessment.
+                If that is you, face the camera directly with your face well lit, centred and uncovered, then try again. If it still fails, contact your examiner.
               </Alert>
-              <div className="flex gap-2">
-                <button className="btn-primary flex-1" onClick={() => { setMismatch(null); void capture(); }} disabled={busy}>Try again</button>
-                <button className="btn-secondary flex-1" onClick={continueFlagged}>Continue anyway</button>
-              </div>
+              <button className="btn-primary w-full" onClick={() => { setMismatch(null); void capture(); }} disabled={busy || !!blockReason}>Try again</button>
             </div>
           ) : (
             <>
@@ -375,7 +478,11 @@ export default function SystemCheck({ mode, reference, heading, onReady }: {
                 <Icon name="camera" />
                 {busy ? 'Capturing…' : mode === 'enroll' ? 'Capture reference photo & continue' : 'Verify identity & continue'}
               </button>
-              {!canContinue && !busy && <p className="text-center text-xs text-neutral-500">Complete the required checks above to continue.</p>}
+              {!canContinue && !busy && (
+                <p className={`text-center text-xs ${blockReason ? 'font-medium text-neutral-950' : 'text-neutral-500'}`} role={blockReason ? 'alert' : undefined}>
+                  {blockReason || 'Complete the required checks above to continue.'}
+                </p>
+              )}
             </>
           )}
         </div>

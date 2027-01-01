@@ -7,7 +7,7 @@ import RichText from '../../components/RichText';
 import { Alert, Badge, Empty, Modal, PageHeader, PageLoading, SeverityBadge, Stat, StatusBadge, Tabs, VerdictBadge } from '../../components/ui';
 import { fmtClock, fmtDateTime, fmtDuration } from '../../lib/format';
 import { CATEGORIES, eventLabel, type Category } from '../../proctoring/eventTypes';
-import type { AdminAssessment, AdminQuestion, Answer, AutoReason, ProctorEventRow, SessionStatus, Verdict } from '../../types';
+import type { AdminAssessment, AdminQuestion, Answer, AutoReason, ProctorEventRow, ScreenCapture, SessionStatus, Verdict } from '../../types';
 
 interface ReportQuestion extends AdminQuestion {
   answer_id: number | null;
@@ -95,14 +95,21 @@ interface ReportData {
     a1_auto_reason: AutoReason; a2_auto_reason: AutoReason;
   };
   candidate: { id: number; name: string; email: string };
-  exam: { id: number; title: string; break_minutes: number; max_violations: number };
+  exam: { id: number; title: string; break_minutes: number; max_violations: number; require_screen_share: number };
+  screens: ScreenCapture[];
   metrics: Record<string, Record<string, number>>;
   events: ProctorEventRow[];
   sections: (Omit<AdminAssessment, 'questions'> & { questions: ReportQuestion[]; total_points: number; scored_points: number })[];
   summary: { riskScore: number; verdict: Verdict; overview: string; assessments: AssessmentSummary[]; highlights: number[] };
 }
 
-type Tab = 'overview' | 'incidents' | 'answers';
+type Tab = 'overview' | 'incidents' | 'screen' | 'answers';
+
+const SCREEN_REASON: Record<ScreenCapture['reason'], string> = {
+  interval: 'Regular capture',
+  focus_lost: 'Focus left the exam',
+  share_started: 'Sharing started',
+};
 const show = (v: unknown) => JSON.stringify(v);
 const AUTO_LABEL = { time: 'Auto-submitted: time limit', violations: 'Auto-submitted: violation limit' } as const;
 
@@ -192,6 +199,7 @@ export default function Report() {
   const [tab, setTab] = useState<Tab>('overview');
   const [filter, setFilter] = useState<{ assessment: 0 | 1 | 2; category: Category | 'all'; serious: boolean }>({ assessment: 0, category: 'all', serious: false });
   const [zoom, setZoom] = useState<ProctorEventRow | null>(null);
+  const [screenZoom, setScreenZoom] = useState<ScreenCapture | null>(null);
 
   const load = useCallback(() => {
     api.get<ReportData>(`/admin/sessions/${id}/report`).then(setData).catch((e) => setError(e.message));
@@ -273,6 +281,7 @@ export default function Report() {
         tabs={[
           { value: 'overview', label: 'Overview' },
           { value: 'incidents', label: 'Incidents', count: data.events.length },
+          { value: 'screen', label: 'Screen captures', count: data.screens.length },
           { value: 'answers', label: 'Answers', count: sections.reduce((s, x) => s + x.questions.length, 0) },
         ]}
       />
@@ -396,6 +405,32 @@ export default function Report() {
           </section>
         )}
 
+        {tab === 'screen' && (
+          <section className="card">
+            <div className="card-header">
+              <h2 className="card-title">Screen captures</h2>
+              <span className="text-xs text-neutral-500">One a minute, and whenever focus left the exam</span>
+            </div>
+            {data.screens.length === 0 ? (
+              <Empty icon="monitor" title="No screen captures">
+                {data.exam.require_screen_share ? 'Captures appear here once the candidate starts an assessment.' : 'Screen sharing is not required for this exam.'}
+              </Empty>
+            ) : (
+              <div className="grid grid-cols-2 gap-3 p-4 md:grid-cols-3 xl:grid-cols-4">
+                {data.screens.map((c) => (
+                  <button key={c.id} className="overflow-hidden rounded-md border border-neutral-200 text-left hover:border-neutral-950" onClick={() => setScreenZoom(c)}>
+                    <img src={fileUrl(c.path)} alt={`Screen at ${fmtClock(c.taken_at)}`} loading="lazy" className="aspect-video w-full bg-neutral-100 object-cover object-top" />
+                    <div className="px-2.5 py-2">
+                      <div className={`truncate text-[13px] ${c.reason === 'focus_lost' ? 'font-semibold text-neutral-950' : 'font-medium'}`}>{SCREEN_REASON[c.reason]}</div>
+                      <div className="text-xs text-neutral-500">A{c.assessment} · {fmtClock(c.taken_at)}</div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
         {tab === 'answers' && sections.map((s) => {
           const n = s.position as 1 | 2;
           const auto = session[`a${n}_auto_reason`];
@@ -419,6 +454,10 @@ export default function Report() {
           );
         })}
       </div>
+
+      <Modal open={!!screenZoom} onClose={() => setScreenZoom(null)} title={screenZoom ? SCREEN_REASON[screenZoom.reason] : ''} description={screenZoom ? `Assessment ${screenZoom.assessment} · ${fmtDateTime(screenZoom.taken_at)}` : undefined} size="lg">
+        {screenZoom && <img src={fileUrl(screenZoom.path)} alt="" className="w-full rounded-md border border-neutral-200" />}
+      </Modal>
 
       <Modal open={!!zoom} onClose={() => setZoom(null)} title={zoom ? eventLabel(zoom.type) : ''} description={zoom ? `Assessment ${zoom.assessment} · ${fmtDateTime(zoom.started_at)}` : undefined} size="lg">
         {zoom && (

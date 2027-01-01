@@ -13,7 +13,7 @@ export type AutoReason = 'time' | 'violations' | null;
 export interface CandidateSession {
   id: number;
   status: SessionStatus;
-  exam: { id: number; title: string; description: string; break_minutes: number; max_violations: number };
+  exam: { id: number; title: string; description: string; break_minutes: number; max_violations: number; require_screen_share: boolean };
   assessments: { position: number; title: string; duration_minutes: number; question_count: number }[];
   a1_started_at: number | null;
   a1_submitted_at: number | null;
@@ -80,6 +80,8 @@ export interface AdminExam {
   description: string;
   break_minutes: number;
   max_violations: number;
+  /** 1 when candidates must share their entire screen during assessments. */
+  require_screen_share: number;
   created_at: number;
   assigned?: number;
   assessments: AdminAssessment[];
@@ -121,6 +123,8 @@ export interface LiveState {
   voice: boolean;
   fullscreen: boolean;
   tabVisible: boolean;
+  /** Whether the candidate's entire screen is being shared (absent when the exam does not require it). */
+  screenShared?: boolean;
   active: EventType[];
   fps: number;
 }
@@ -131,6 +135,14 @@ export interface LiveEntry {
   live?: Partial<LiveState>;
   thumb?: string;
   at?: number;
+}
+
+export interface ScreenCapture {
+  id: number;
+  assessment: number;
+  taken_at: number;
+  reason: 'interval' | 'focus_lost' | 'share_started';
+  path: string;
 }
 
 export interface AdminSessionRow {

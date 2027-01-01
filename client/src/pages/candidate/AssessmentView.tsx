@@ -4,10 +4,10 @@ import Icon from '../../components/Icon';
 import { Alert, Badge, Loading, Modal, PageLoading, useNow } from '../../components/ui';
 import { fmtCountdown } from '../../lib/format';
 import { EVENT_TYPES, eventLabel, type EventType } from '../../proctoring/eventTypes';
-import { captureSnapshot } from '../../proctoring/FrameAnalyzer';
 import { loadVisionModels, warmUpVision } from '../../proctoring/models';
 import { ProctorEngine, type ProctorEventStart } from '../../proctoring/ProctorEngine';
 import { ProctorReporter } from '../../proctoring/reporter';
+import { ScreenRecorder, ScreenShareError, isLive, requestScreenShare } from '../../proctoring/screen';
 import type { Answer, CandidateQuestion, CandidateSession } from '../../types';
 import { CodingQuestion, McqQuestion } from './Questions';
 
@@ -23,9 +23,11 @@ type SaveState = 'idle' | 'saving' | 'saved' | 'error';
 
 const WARNING_MS = 10_000;
 
-// What the candidate is told to do. Types not listed here (low severity, and a
-// lost camera, which has its own dialog) are recorded without telling them.
+// What the candidate is told to do. Types not listed here (low severity) are recorded
+// without telling them.
 const GUIDANCE: Partial<Record<EventType, string>> = {
+  camera_lost: 'Turn your camera back on.',
+  screen_share_stopped: 'Share your entire screen again to continue.',
   no_person: 'Stay in front of the camera at all times.',
   multiple_people: 'Only you may be visible to the camera.',
   identity_mismatch: 'Keep your own face clearly visible to the camera.',
@@ -48,8 +50,10 @@ const GUIDANCE: Partial<Record<EventType, string>> = {
   multiple_monitors: 'Disconnect extra monitors.',
 };
 
-// Mirrors the server: serious incidents count towards auto-submit, except a lost camera.
-const countsAsViolation = (t: EventType) => EVENT_TYPES[t].severity === 'high' && t !== 'camera_lost';
+// Mirrors the server: serious incidents count towards auto-submit.
+const countsAsViolation = (t: EventType) => EVENT_TYPES[t].severity === 'high';
+
+const sameTypes = (a: EventType[], b: EventType[]) => a.length === b.length && a.every((t, i) => t === b[i]);
 
 const initialAnswer = (q: CandidateQuestion): Answer =>
   q.saved ?? (q.type === 'mcq' ? { choice: null } : { code: q.starter_code ?? '', language: q.language ?? 'javascript' });
@@ -63,12 +67,14 @@ const loadFlags = (key: string): number[] => {
   try { return JSON.parse(localStorage.getItem(key) || '[]'); } catch { return []; }
 };
 
-export default function AssessmentView({ session, n, stream, offset, preflightMismatch, onSubmitted, onReconnect }: {
+export default function AssessmentView({ session, n, stream, offset, screen, onScreen, onSubmitted, onReconnect }: {
   session: CandidateSession;
   n: 1 | 2;
   stream: MediaStream;
   offset: number;
-  preflightMismatch: number | null;
+  /** The candidate's shared screen (required when the exam asks for it). */
+  screen: MediaStream | null;
+  onScreen: (s: MediaStream) => void;
   onSubmitted: (s: CandidateSession) => void;
   onReconnect: () => Promise<void>;
 }) {
@@ -90,12 +96,18 @@ export default function AssessmentView({ session, n, stream, offset, preflightMi
   const [error, setError] = useState('');
   const [fullscreen, setFullscreen] = useState(!!document.fullscreenElement);
   const [cameraLost, setCameraLost] = useState(false);
+  // Incidents in progress, from the engine: drive the blocking notices below.
+  const [active, setActive] = useState<EventType[]>([]);
+  const screenRequired = !!session.exam.require_screen_share;
+  const [screenStopped, setScreenStopped] = useState(screenRequired && !isLive(screen));
+  const [shareError, setShareError] = useState('');
+  const [sharing, setSharing] = useState(false);
+  const contentRef = useRef<HTMLDivElement>(null);
   const answersRef = useRef(answers);
   answersRef.current = answers;
   const saveTimers = useRef<Record<number, number>>({});
   const pendingSaves = useRef(0);
   const submittedRef = useRef(false);
-  const mismatchReported = useRef(false);
   const warningKey = useRef(0);
   // Time on each question while the page is visible, sent with each heartbeat and on submit.
   const qTime = useRef<Record<number, { ms: number; visits: number }>>({});
@@ -249,29 +261,69 @@ export default function AssessmentView({ session, n, stream, offset, preflightMi
       engine = new ProctorEngine(video, stream, models, session.reference_descriptor, {
         onEventStart: (id, e) => { reporter.start(id, e); notify(e); },
         onEventEnd: (id, at) => reporter.end(id, at),
+        onLive: (l) => setActive((prev) => (sameTypes(prev, l.active) ? prev : l.active)),
       });
       engine.start();
+      if (screenRequired) engine.setScreenShare(isLive(screen) ? 'shared' : 'stopped');
       reporter.startHeartbeat(engine, video);
-      if (preflightMismatch != null && !mismatchReported.current) {
-        mismatchReported.current = true;
-        const t = Date.now();
-        reporter.start(-1, {
-          type: 'identity_mismatch', started_at: t, ended_at: t, snapshot: captureSnapshot(video),
-          message: `Pre-assessment identity check failed (distance ${preflightMismatch.toFixed(2)}); candidate chose to continue`,
-        });
-      }
     }).catch((err) => setError(`Proctoring failed to start: ${err.message}`));
 
     const track = stream.getVideoTracks()[0];
     const onEnded = () => setCameraLost(true);
     track?.addEventListener('ended', onEnded);
+
+    // Screenshots of the shared screen; ending the share is a violation and pauses the exam.
+    let recorder: ScreenRecorder | null = null;
+    const screenTrack = screenRequired ? screen?.getVideoTracks()[0] : undefined;
+    const onScreenEnded = () => {
+      setScreenStopped(true);
+      engine?.setScreenShare('stopped');
+    };
+    if (screenRequired && screen && isLive(screen)) {
+      setScreenStopped(false);
+      recorder = new ScreenRecorder(screen, (image, reason) => {
+        api.post(`/candidate/sessions/${session.id}/screens`, { image, reason }).catch(() => {});
+      });
+      recorder.start();
+      screenTrack?.addEventListener('ended', onScreenEnded);
+    } else if (screenRequired) {
+      setScreenStopped(true);
+    }
     return () => {
       cancelled = true;
       engine?.stop();
       reporter.stopHeartbeat();
+      recorder?.stop();
       track?.removeEventListener('ended', onEnded);
+      screenTrack?.removeEventListener('ended', onScreenEnded);
     };
-  }, [hasData, stream, session.id, session.reference_descriptor, preflightMismatch, notify, showWarning, handleClosed, limit, takeQuestionTime]);
+  }, [hasData, stream, screen, screenRequired, session.id, session.reference_descriptor, notify, showWarning, handleClosed, limit, takeQuestionTime]);
+
+  const shareAgain = async () => {
+    setShareError('');
+    setSharing(true);
+    try {
+      onScreen(await requestScreenShare());
+    } catch (e) {
+      setShareError(e instanceof ScreenShareError ? e.message : (e as Error).message);
+    } finally {
+      setSharing(false);
+    }
+  };
+
+  // The exam is hidden while monitoring cannot work, and while the person at the camera is not
+  // the enrolled candidate: answering stays possible only with the camera on and uncovered, the
+  // screen shared and the candidate's own face recognised. The identity check keeps running, so
+  // the exam reopens as soon as the candidate faces the camera again (usually within a second).
+  const cameraOff = cameraLost || active.includes('camera_lost');
+  const cameraCovered = !cameraOff && (active.includes('camera_blocked') || active.includes('frozen_frame'));
+  const wrongPerson = !cameraOff && !cameraCovered && active.includes('identity_mismatch');
+  const paused = cameraOff || cameraCovered || wrongPerson || (screenRequired && screenStopped);
+  const notVisible = !paused && active.includes('no_person');
+  useEffect(() => {
+    contentRef.current?.toggleAttribute('inert', paused);
+    if (paused && document.activeElement instanceof HTMLElement) document.activeElement.blur();
+  }, [paused]);
 
   const setAnswer = (qid: number, a: Answer) => {
     setAnswers((prev) => ({ ...prev, [qid]: a }));
@@ -422,50 +474,45 @@ export default function AssessmentView({ session, n, stream, offset, preflightMi
         </div>
       )}
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[248px_minmax(0,1fr)]">
-        {/* Left column: question palette, then the camera preview. The video must stay
-            rendered at every breakpoint (the engine reads frames from it), so on small
-            screens the column dissolves and the video floats as a thumbnail. */}
-        <div className="contents lg:flex lg:min-h-0 lg:flex-col lg:overflow-y-auto lg:border-r lg:border-neutral-200 lg:bg-white lg:p-4">
-        <nav className="hidden pb-5 lg:block" aria-label="Questions">
-          <div className="section-label mb-3">Questions</div>
-          <div className="grid grid-cols-5 gap-1.5">
-            {data.questions.map((x, i) => {
-              const done = isAnswered(x, answers[x.id]);
-              const flagged = flags.includes(x.id);
-              return (
-                <button
-                  key={x.id}
-                  onClick={() => setIdx(i)}
-                  aria-current={i === idx ? 'step' : undefined}
-                  aria-label={`Question ${i + 1}${done ? ', answered' : ''}${flagged ? ', marked for review' : ''}`}
-                  className={`relative flex h-9 items-center justify-center rounded border text-[13px] font-semibold tabular-nums ${
-                    done ? 'border-neutral-950 bg-neutral-950 text-white' : 'border-neutral-300 bg-white text-neutral-800 hover:border-neutral-950'
-                  } ${i === idx ? 'outline outline-2 outline-offset-2 outline-neutral-950' : ''}`}
-                >
-                  {i + 1}
-                  {flagged && <span className="absolute -right-1 -top-1 flex h-3.5 w-3.5 items-center justify-center rounded-full border border-neutral-950 bg-white text-neutral-950"><Icon name="flag" className="h-2.5 w-2.5" strokeWidth={2.5} /></span>}
-                </button>
-              );
-            })}
-          </div>
-          <dl className="mt-5 space-y-2 border-t border-neutral-200 pt-4 text-[13px]">
-            <div className="flex items-center justify-between"><dt className="flex items-center gap-2 text-neutral-600"><span className="h-3 w-3 rounded-sm bg-neutral-950" /> Answered</dt><dd className="font-semibold tabular-nums">{answeredCount}</dd></div>
-            <div className="flex items-center justify-between"><dt className="flex items-center gap-2 text-neutral-600"><span className="h-3 w-3 rounded-sm border border-neutral-300" /> Not answered</dt><dd className="font-semibold tabular-nums">{total - answeredCount}</dd></div>
-            <div className="flex items-center justify-between"><dt className="flex items-center gap-2 text-neutral-600"><Icon name="flag" className="h-3 w-3" /> Marked for review</dt><dd className="font-semibold tabular-nums">{flags.length}</dd></div>
-          </dl>
-        </nav>
-        <div className="fixed bottom-3 right-3 z-30 w-32 overflow-hidden rounded-md border border-neutral-950 bg-neutral-900 lg:relative lg:bottom-auto lg:right-auto lg:z-auto lg:mt-auto lg:w-full lg:border-neutral-200">
-          <video ref={videoRef} autoPlay muted playsInline className="mirror aspect-[4/3] w-full object-cover" />
-          <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded bg-neutral-950/80 px-1.5 py-0.5 text-2xs font-semibold uppercase tracking-wide text-white">
-            <Icon name="camera" className="h-3 w-3" /> Monitoring
-          </span>
+      {notVisible && (
+        <div role="status" className="flex shrink-0 items-center gap-2 border-b border-neutral-950 bg-neutral-950 px-4 py-2 text-[13px] font-medium text-white">
+          <Icon name="user" className="h-4 w-4" /> You are not visible to the camera. Sit in front of the camera with your face clearly visible.
         </div>
-        </div>
+      )}
 
-        {/* Question */}
-        <main className="min-h-0 overflow-y-auto">
-          <div className="mx-auto max-w-4xl px-4 py-6 sm:px-6">
+      <div ref={contentRef} className="flex min-h-0 flex-1 flex-col">
+        {/* Question navigator and question share one centred column, so checking the
+            question list does not mean looking towards the edge of the screen. */}
+        <main className="min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto max-w-4xl px-4 py-5 sm:px-6">
+            <nav className="card mb-4 flex flex-wrap items-center justify-between gap-x-6 gap-y-3 px-4 py-3" aria-label="Questions">
+              <div className="flex flex-wrap gap-1.5">
+                {data.questions.map((x, i) => {
+                  const done = isAnswered(x, answers[x.id]);
+                  const flagged = flags.includes(x.id);
+                  return (
+                    <button
+                      key={x.id}
+                      onClick={() => setIdx(i)}
+                      aria-current={i === idx ? 'step' : undefined}
+                      aria-label={`Question ${i + 1}${done ? ', answered' : ''}${flagged ? ', marked for review' : ''}`}
+                      className={`relative flex h-9 w-9 items-center justify-center rounded border text-[13px] font-semibold tabular-nums ${
+                        done ? 'border-neutral-950 bg-neutral-950 text-white' : 'border-neutral-300 bg-white text-neutral-800 hover:border-neutral-950'
+                      } ${i === idx ? 'outline outline-2 outline-offset-2 outline-neutral-950' : ''}`}
+                    >
+                      {i + 1}
+                      {flagged && <span className="absolute -right-1 -top-1 flex h-3.5 w-3.5 items-center justify-center rounded-full border border-neutral-950 bg-white text-neutral-950"><Icon name="flag" className="h-2.5 w-2.5" strokeWidth={2.5} /></span>}
+                    </button>
+                  );
+                })}
+              </div>
+              <dl className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px]">
+                <div className="flex items-center gap-1.5"><dt className="flex items-center gap-1.5 text-neutral-600"><span className="h-3 w-3 rounded-sm bg-neutral-950" /> Answered</dt><dd className="font-semibold tabular-nums">{answeredCount}</dd></div>
+                <div className="flex items-center gap-1.5"><dt className="flex items-center gap-1.5 text-neutral-600"><span className="h-3 w-3 rounded-sm border border-neutral-300" /> Not answered</dt><dd className="font-semibold tabular-nums">{total - answeredCount}</dd></div>
+                <div className="flex items-center gap-1.5"><dt className="flex items-center gap-1.5 text-neutral-600"><Icon name="flag" className="h-3 w-3" /> Marked</dt><dd className="font-semibold tabular-nums">{flags.length}</dd></div>
+              </dl>
+            </nav>
+
             <article className="card">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 px-5 py-3">
                 <div className="flex items-center gap-2">
@@ -492,16 +539,64 @@ export default function AssessmentView({ session, n, stream, offset, preflightMi
             {error && <div className="mt-4"><Alert>{error}</Alert></div>}
           </div>
         </main>
-
       </div>
 
-      {cameraLost && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-neutral-950/70 p-4">
-          <div className="card max-w-sm p-6 text-center">
-            <span className="mx-auto flex h-10 w-10 items-center justify-center rounded-full border border-neutral-950"><Icon name="camera" className="h-5 w-5" /></span>
-            <h2 className="mt-3 text-base font-semibold">Camera disconnected</h2>
-            <p className="mt-1 text-sm text-neutral-600">Your timer is still running. Reconnect your camera to continue the assessment.</p>
-            <button className="btn-primary mt-4 w-full" onClick={() => onReconnect().then(() => setCameraLost(false)).catch((e) => setError(e.message))}>Reconnect camera</button>
+      {/* Camera preview. It must stay rendered: the proctoring engine reads frames from it. */}
+      <div className={`fixed bottom-3 right-3 overflow-hidden rounded-md border bg-neutral-900 ${wrongPerson ? 'z-50 w-56 border-white lg:w-64' : 'z-30 w-36 border-neutral-950 lg:w-44'}`}>
+        <video ref={videoRef} autoPlay muted playsInline className="mirror aspect-[4/3] w-full object-cover" />
+        <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded bg-neutral-950/80 px-1.5 py-0.5 text-2xs font-semibold uppercase tracking-wide text-white">
+          <Icon name="camera" className="h-3 w-3" /> Monitoring
+        </span>
+      </div>
+
+      {paused && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-neutral-950 p-4" role="alertdialog" aria-modal="true" aria-labelledby="paused-title">
+          <div className="card w-full max-w-md p-6 text-center">
+            <span className="mx-auto flex h-10 w-10 items-center justify-center rounded-full border border-neutral-950">
+              <Icon name={cameraOff || cameraCovered || wrongPerson ? 'camera' : 'monitor'} className="h-5 w-5" />
+            </span>
+            {cameraOff ? (
+              <>
+                <h2 id="paused-title" className="mt-3 text-base font-semibold">Your camera is off</h2>
+                <p className="mt-1 text-sm text-neutral-600">
+                  The assessment is hidden until your camera is back on. Your timer is still running and this has been recorded as a violation.
+                  Turn the camera on (check any privacy switch or shutter), or reconnect it.
+                </p>
+                <button className="btn-primary mt-4 w-full" onClick={() => onReconnect().then(() => setCameraLost(false)).catch((e) => setError(e.message))}>Reconnect camera</button>
+              </>
+            ) : cameraCovered ? (
+              <>
+                <h2 id="paused-title" className="mt-3 text-base font-semibold">Your camera is covered</h2>
+                <p className="mt-1 text-sm text-neutral-600">
+                  The camera shows a dark, blank or frozen picture, so your face cannot be seen. The assessment is hidden until it can.
+                  Your timer is still running and this has been recorded as a violation. Uncover the camera and sit in front of it.
+                </p>
+              </>
+            ) : wrongPerson ? (
+              <>
+                <h2 id="paused-title" className="mt-3 text-base font-semibold">Face does not match</h2>
+                <p className="mt-1 text-sm text-neutral-600">
+                  The person in front of the camera does not match the photo taken at the start of the exam, so the assessment is hidden.
+                  Your timer is still running and this has been recorded as a violation.
+                </p>
+                <p className="mt-2 text-sm text-neutral-600">
+                  Only the registered candidate may continue. Sit in front of the camera, face it directly with your face well lit and
+                  uncovered (see the preview in the corner), and the assessment will reopen as soon as you are recognised.
+                </p>
+              </>
+            ) : (
+              <>
+                <h2 id="paused-title" className="mt-3 text-base font-semibold">Screen sharing stopped</h2>
+                <p className="mt-1 text-sm text-neutral-600">
+                  This assessment requires your entire screen to be shared. The assessment is hidden until you share it again.
+                  Your timer is still running and this has been recorded as a violation.
+                </p>
+                {shareError && <div className="mt-3 text-left"><Alert>{shareError}</Alert></div>}
+                <button className="btn-primary mt-4 w-full" disabled={sharing} onClick={() => void shareAgain()}>
+                  <Icon name="monitor" /> {sharing ? 'Waiting for the browser…' : 'Share entire screen'}
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}

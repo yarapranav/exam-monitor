@@ -5,3 +5,4 @@ client/public/mediapipe-wasm/
 client/public/ort/
 *.log
 .env
+*.tsbuildinfo

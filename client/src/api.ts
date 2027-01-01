@@ -1,42 +1,36 @@
 import type { Role, User } from './types';
 
-// Admin and candidate logins are stored separately, so both portals can be open
-// in one browser (e.g. the admin watching while testing as a candidate) without
-// one sign-in replacing the other.
+// Logins are HttpOnly cookies set by the server (one per portal, so the admin and candidate
+// portals can be open in one browser). Page scripts never see them.
 export const PORTALS: Role[] = ['admin', 'candidate'];
-export const tokenKey = (portal: Role) => `exam-monitor.token.${portal}`;
-
-export function getToken(portal: Role): string | null {
-  try { return localStorage.getItem(tokenKey(portal)); } catch { return null; }
-}
-
-export function setToken(portal: Role, token: string | null) {
-  try {
-    if (token) localStorage.setItem(tokenKey(portal), token);
-    else localStorage.removeItem(tokenKey(portal));
-  } catch { /* storage unavailable: session lasts until reload */ }
-}
-
-/** Which login an API call is made with, from the API area it calls. */
-const portalOfApi = (path: string): Role | null =>
-  path.startsWith('/admin') || path.startsWith('/files') ? 'admin' : path.startsWith('/candidate') ? 'candidate' : null;
 
 export class ApiError extends Error {
   constructor(message: string, public status: number) { super(message); }
 }
 
-async function request<T>(method: string, path: string, body?: unknown, explicitToken?: string): Promise<T> {
-  const portal = portalOfApi(path);
-  const token = explicitToken ?? (portal ? getToken(portal) : null);
+// Told when the server says a portal's login has ended (signed out elsewhere or expired), so
+// the page leaves that portal at once instead of carrying on.
+let onSignedOut: ((portal: Role) => void) | null = null;
+export const setSignedOutHandler = (fn: ((portal: Role) => void) | null) => { onSignedOut = fn; };
+const portalOfApiPath = (path: string): Role | null =>
+  path.startsWith('/candidate/') ? 'candidate' : path.startsWith('/admin/') || path.startsWith('/files/') ? 'admin' : null;
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(`/api${path}`, {
     method,
+    credentials: 'same-origin',
     headers: {
+      // The server rejects data-changing requests without this header (cross-site protection).
+      'X-Requested-With': 'exam-monitor',
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    const portal = portalOfApiPath(path);
+    if (portal) onSignedOut?.(portal);
+  }
   if (!res.ok) throw new ApiError(data.error || `Request failed (${res.status})`, res.status);
   return data as T;
 }
@@ -47,10 +41,10 @@ export const api = {
   put: <T>(p: string, b: unknown = {}) => request<T>('PUT', p, b),
   patch: <T>(p: string, b: unknown = {}) => request<T>('PATCH', p, b),
   del: <T>(p: string) => request<T>('DELETE', p),
-  /** Who a stored token belongs to. */
-  me: (token: string) => request<{ user: User }>('GET', '/auth/me', undefined, token),
+  /** Who is signed in to a portal in this browser. */
+  me: (portal: Role) => request<{ user: User }>('GET', `/auth/me?portal=${portal}`),
+  logout: (portal: Role) => request<{ ok: true }>('POST', '/auth/logout', { portal }),
 };
 
-// Evidence images are served behind admin auth; <img> can't send headers.
-export const fileUrl = (path: string | null | undefined) =>
-  path ? `/api/files/${path}?token=${encodeURIComponent(getToken('admin') || '')}` : '';
+// Evidence images are served behind the admin login cookie.
+export const fileUrl = (path: string | null | undefined) => (path ? `/api/files/${path}` : '');

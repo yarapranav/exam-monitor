@@ -1,44 +1,73 @@
-import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import jwt from 'jsonwebtoken';
-import { DATA_DIR, db } from './db.js';
+import { createHash, randomBytes } from 'node:crypto';
+import { db } from './db.js';
 
-// Key that signs login tokens. Set JWT_SECRET in production; otherwise a random key is
-// created on first start and kept in server/data/ (not in git), so every installation
-// has its own and nobody can forge a login from the public source code.
-function loadSecret() {
-  if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
-  const file = join(DATA_DIR, 'jwt-secret');
-  if (existsSync(file)) {
-    const saved = readFileSync(file, 'utf8').trim();
-    if (saved.length >= 32) return saved;
+// Admin and candidate logins are separate cookies, so both portals can be open in one
+// browser without one sign-in replacing the other.
+export const PORTALS = ['admin', 'candidate'];
+export const SESSION_MS = 12 * 60 * 60 * 1000;
+export const cookieName = (portal) => `em_${portal}`;
+
+const hash = (token) => createHash('sha256').update(token).digest('hex');
+
+export function parseCookies(header) {
+  const out = {};
+  for (const part of String(header || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    const key = part.slice(0, i).trim();
+    if (!key || key in out) continue;
+    try { out[key] = decodeURIComponent(part.slice(i + 1).trim()); } catch { /* malformed value */ }
   }
-  const secret = randomBytes(48).toString('hex');
-  writeFileSync(file, secret, { mode: 0o600 });
-  return secret;
+  return out;
 }
-const SECRET = loadSecret();
 
-export const signToken = (user) =>
-  jwt.sign({ id: user.id, role: user.role }, SECRET, { expiresIn: '12h' });
+export const tokenFrom = (req, portal) => parseCookies(req.headers.cookie)[cookieName(portal)] || null;
 
-export const verifyToken = (token) => {
-  try {
-    const payload = jwt.verify(token, SECRET);
-    return db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(payload.id) || null;
-  } catch {
-    return null;
-  }
-};
+/** Starts a login and returns the token for the cookie. */
+export function createLogin(user) {
+  const token = randomBytes(32).toString('base64url');
+  const now = Date.now();
+  db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ?').run(now);
+  db.prepare('INSERT INTO auth_sessions (id, user_id, portal, created_at, expires_at) VALUES (?, ?, ?, ?, ?)')
+    .run(hash(token), user.id, user.role, now, now + SESSION_MS);
+  return token;
+}
 
-// EventSource cannot send headers, so the token is also accepted as ?token=
-export const requireAuth = (role) => (req, res, next) => {
-  const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : req.query.token;
-  const user = token && verifyToken(token);
+/** The user a portal's login token belongs to, or null if it is unknown, expired or signed out. */
+export function userForToken(token, portal) {
+  if (typeof token !== 'string' || !token || token.length > 128) return null;
+  const row = db.prepare(`
+    SELECT u.id, u.name, u.email, u.role, s.portal, s.expires_at
+    FROM auth_sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?
+  `).get(hash(token));
+  if (!row || row.expires_at <= Date.now() || row.portal !== portal || row.role !== portal) return null;
+  return { id: row.id, name: row.name, email: row.email, role: row.role };
+}
+
+export function revokeToken(token) {
+  if (typeof token === 'string' && token) db.prepare('DELETE FROM auth_sessions WHERE id = ?').run(hash(token));
+}
+
+/** Ends every login of a user to a portal (all browsers, tabs and devices). */
+export function revokeUserLogins(userId, portal) {
+  db.prepare('DELETE FROM auth_sessions WHERE user_id = ? AND portal = ?').run(userId, portal);
+}
+
+// HttpOnly: page scripts cannot read it. SameSite=Strict: other sites cannot send it.
+// Secure whenever the site is served over HTTPS.
+const cookieOptions = (req) => ({ httpOnly: true, sameSite: 'strict', secure: req.secure, path: '/' });
+
+export function setLoginCookie(req, res, portal, token) {
+  res.cookie(cookieName(portal), token, { ...cookieOptions(req), maxAge: SESSION_MS });
+}
+
+export function clearLoginCookie(req, res, portal) {
+  res.clearCookie(cookieName(portal), cookieOptions(req));
+}
+
+export const requireAuth = (portal) => (req, res, next) => {
+  const user = userForToken(tokenFrom(req, portal), portal);
   if (!user) return res.status(401).json({ error: 'Not authenticated' });
-  if (role && user.role !== role) return res.status(403).json({ error: 'Forbidden' });
   req.user = user;
   next();
 };

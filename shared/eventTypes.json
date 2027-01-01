@@ -31,7 +31,7 @@
     "camera_blocked":     { "label": "Camera covered or blank",           "category": "camera",    "severity": "high",   "weight": 20 },
     "low_light":          { "label": "Very low lighting",                 "category": "camera",    "severity": "low",    "weight": 3 },
     "frozen_frame":       { "label": "Camera feed frozen",                "category": "camera",    "severity": "high",   "weight": 20 },
-    "camera_lost":        { "label": "Camera disconnected",               "category": "camera",    "severity": "high",   "weight": 20 },
+    "camera_lost":        { "label": "Camera turned off or disconnected", "category": "camera",  "severity": "high",   "weight": 20 },
     "virtual_camera":     { "label": "Virtual camera software in use",    "category": "camera",    "severity": "high",   "weight": 25 },
 
     "voice_detected":     { "label": "Voice / speech detected",           "category": "audio",     "severity": "medium", "weight": 8 },
@@ -46,6 +46,7 @@
     "right_click":        { "label": "Right-click",                       "category": "browser",   "severity": "low",    "weight": 2 },
     "devtools_shortcut":  { "label": "Blocked shortcut (devtools, print)", "category": "browser",  "severity": "medium", "weight": 15 },
     "multiple_monitors":  { "label": "Multiple monitors connected",       "category": "browser",   "severity": "high",   "weight": 15 },
+    "screen_share_stopped": { "label": "Screen sharing stopped",          "category": "browser",   "severity": "high",   "weight": 15 },
     "window_resized":     { "label": "Exam window resized / split screen", "category": "browser",  "severity": "low",    "weight": 5 }
   }
 }

@@ -102,17 +102,15 @@ export function refreshSession(session) {
   return session;
 }
 
-// Serious incidents that count towards the auto-submit limit. A dropped camera
-// can be a hardware fault, so it is recorded but not counted.
-const NOT_COUNTED = ['camera_lost'];
-
+// Serious (high-severity) incidents count towards the auto-submit limit. That includes the
+// camera being turned off or disconnected: monitoring cannot work without it.
 export function violationCount(sessionId, n) {
   return db.prepare(
-    `SELECT COUNT(*) c FROM events WHERE session_id = ? AND assessment = ? AND severity = 'high' AND type NOT IN (${NOT_COUNTED.map(() => '?').join(',')})`,
-  ).get(sessionId, n, ...NOT_COUNTED).c;
+    "SELECT COUNT(*) c FROM events WHERE session_id = ? AND assessment = ? AND severity = 'high'",
+  ).get(sessionId, n).c;
 }
 
-export const countsAsViolation = (type, severity) => severity === 'high' && !NOT_COUNTED.includes(type);
+export const countsAsViolation = (type, severity) => severity === 'high';
 
 // Looking away from the screen is a warning. Every LOOK_AWAY_PER_VIOLATION warnings
 // in one assessment add a violation (a 'repeated_looking_away' incident).
@@ -126,7 +124,8 @@ export function lookAwayCount(sessionId, n) {
 }
 
 export function publicSession(session) {
-  const exam = db.prepare('SELECT id, title, description, break_minutes, max_violations FROM exams WHERE id = ?').get(session.exam_id);
+  const exam = db.prepare('SELECT id, title, description, break_minutes, max_violations, require_screen_share FROM exams WHERE id = ?').get(session.exam_id);
+  exam.require_screen_share = !!exam.require_screen_share;
   const assessments = getAssessments(session.exam_id).map((a) => ({
     position: a.position,
     title: a.title,

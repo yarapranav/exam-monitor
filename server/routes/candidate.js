@@ -248,6 +248,26 @@ router.patch('/sessions/:id/events/:eventId', (req, res) => {
   res.json({ ok: true });
 });
 
+// Screenshots of the shared screen: one a minute, plus one when focus leaves the exam.
+const SCREEN_REASONS = ['interval', 'focus_lost', 'share_started'];
+const SCREEN_LIMIT_PER_MINUTE = 6;
+
+router.post('/sessions/:id/screens', (req, res) => {
+  const s = req.session;
+  const n = activeAssessment(s);
+  if (!n) return res.status(409).json({ error: 'Monitoring is off outside assessments' });
+  const now = Date.now();
+  const recent = db.prepare('SELECT COUNT(*) c FROM screen_captures WHERE session_id = ? AND taken_at > ?').get(s.id, now - 60_000).c;
+  if (recent >= SCREEN_LIMIT_PER_MINUTE) return res.status(429).json({ error: 'Too many screen captures' });
+  if (!/^data:image\/(jpeg|png|webp);base64,/.test(req.body?.image || '')) return res.status(400).json({ error: 'Invalid image' });
+  const reason = SCREEN_REASONS.includes(req.body?.reason) ? req.body.reason : 'interval';
+  const id = Number(db.prepare('INSERT INTO screen_captures (session_id, assessment, taken_at, reason) VALUES (?, ?, ?, ?)')
+    .run(s.id, n, now, reason).lastInsertRowid);
+  const path = saveImage(s.id, `screen${id}`, req.body.image);
+  db.prepare('UPDATE screen_captures SET path = ? WHERE id = ?').run(path, id);
+  res.json({ id });
+});
+
 router.post('/sessions/:id/heartbeat', (req, res) => {
   const s = req.session;
   const n = activeAssessment(s);

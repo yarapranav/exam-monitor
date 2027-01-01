@@ -97,7 +97,7 @@ export default function ExamEditor() {
   const { id } = useParams();
   const navigate = useNavigate();
   const [exam, setExam] = useState<AdminExam | null>(null);
-  const [form, setForm] = useState({ title: '', description: '', break_minutes: 45, max_violations: 5 });
+  const [form, setForm] = useState({ title: '', description: '', break_minutes: 45, max_violations: 5, require_screen_share: true });
   const [editing, setEditing] = useState<Editing>(null);
   const [error, setError] = useState('');
   const [saved, setSaved] = useState(false);
@@ -105,7 +105,7 @@ export default function ExamEditor() {
   const load = useCallback(() => {
     api.get<AdminExam>(`/admin/exams/${id}`).then((e) => {
       setExam(e);
-      setForm({ title: e.title, description: e.description, break_minutes: e.break_minutes, max_violations: e.max_violations });
+      setForm({ title: e.title, description: e.description, break_minutes: e.break_minutes, max_violations: e.max_violations, require_screen_share: !!e.require_screen_share });
     }).catch((e) => setError(e.message));
   }, [id]);
 
@@ -113,7 +113,8 @@ export default function ExamEditor() {
 
   if (!exam) return error ? <Alert>{error}</Alert> : <PageLoading />;
 
-  const dirty = form.title !== exam.title || form.description !== exam.description || form.break_minutes !== exam.break_minutes || form.max_violations !== exam.max_violations;
+  const dirty = form.title !== exam.title || form.description !== exam.description || form.break_minutes !== exam.break_minutes
+    || form.max_violations !== exam.max_violations || form.require_screen_share !== !!exam.require_screen_share;
 
   const saveExam = async () => {
     await api.put(`/admin/exams/${id}`, form);
@@ -183,6 +184,13 @@ export default function ExamEditor() {
               <Field label="Auto-submit after violations" htmlFor="ex-viol" hint="Serious incidents (phone, another person, tab switch, …) per assessment before it is submitted automatically. 0 turns this off.">
                 <input id="ex-viol" className="input" type="number" min={0} value={form.max_violations} onChange={(e) => setForm({ ...form, max_violations: Number(e.target.value) })} />
               </Field>
+              <div className="flex items-start gap-3">
+                <input id="ex-screen" name="require_screen_share" type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-neutral-950" checked={form.require_screen_share} onChange={(e) => setForm({ ...form, require_screen_share: e.target.checked })} />
+                <label htmlFor="ex-screen" className="text-sm text-neutral-800">
+                  <span className="font-medium text-neutral-950">Require screen sharing</span>
+                  <span className="mt-0.5 block text-[13px] text-neutral-500">Candidates share their entire screen during each assessment. Screenshots are kept in the report, and stopping the share counts as a violation.</span>
+                </label>
+              </div>
             </div>
             <div className="flex items-center justify-end gap-3 border-t border-neutral-200 bg-neutral-50 px-5 py-3">
               {saved && <span className="inline-flex items-center gap-1 text-[13px] text-neutral-600"><Icon name="check" className="h-3.5 w-3.5" /> Saved</span>}
